@@ -1,0 +1,113 @@
+﻿[CmdletBinding()]
+param(
+    [string]$ReaderZip = '',
+    [string]$PackageStage = ''
+)
+
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+
+$version = (Get-Content -LiteralPath (Join-Path $root 'src\core\VERSION') -Raw).Trim()
+$deps = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'dependencies.json') -Raw | ConvertFrom-Json
+
+function Get-Dependency($Spec, [string]$LocalFile) {
+    $archive = $LocalFile
+    if (-not $archive) {
+        $cache = Join-Path $root 'deps'
+        New-Item -ItemType Directory -Path $cache -Force | Out-Null
+        $archive = Join-Path $cache ([IO.Path]::GetFileName($Spec.url))
+    }
+    if (-not $LocalFile -and -not (Test-Path -LiteralPath $archive)) {
+        Write-Host "正在准备构建依赖: $($Spec.url)"
+        $part = "$archive.part"
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest -Uri $Spec.url -OutFile $part -UseBasicParsing
+        if ((Get-FileHash -LiteralPath $part -Algorithm $Spec.algorithm).Hash -ne $Spec.hash) {
+            throw "下载文件校验失败: $part"
+        }
+        Move-Item -LiteralPath $part -Destination $archive
+    } elseif ((Get-FileHash -LiteralPath $archive -Algorithm $Spec.algorithm).Hash -ne $Spec.hash) {
+        throw "依赖校验失败，请检查文件与 scripts/dependencies.json: $archive"
+    }
+    return (Resolve-Path -LiteralPath $archive).Path
+}
+
+$readerArchive = Get-Dependency $deps.reader $ReaderZip
+if ($PackageStage) {
+    $PackageStage = (Resolve-Path -LiteralPath $PackageStage).Path
+    if ((Split-Path -Parent $PackageStage) -ne (Join-Path $root 'build') -or
+        (Get-ChildItem -LiteralPath $PackageStage -Force)) {
+        throw '发布构建需要 build 下单独的空暂存目录。'
+    }
+    $runtimeArchive = Get-Dependency $deps.runtime
+    $output = $PackageStage
+} else {
+    & (Join-Path $PSScriptRoot 'clean.ps1') -IncludeReaders
+    $output = $root
+}
+
+# Git 只保留图标生成源码。首次构建时补齐桌面和网页图标。
+if (-not (Test-Path -LiteralPath (Join-Path $root 'src\gui\assets\app.ico')) -or
+    -not (Test-Path -LiteralPath (Join-Path $root 'src\gui\web\assets\favicon.ico'))) {
+    python -B (Join-Path $root 'tools\generate_app_icon.py')
+    if ($LASTEXITCODE -ne 0) { throw '生成图标失败。' }
+}
+
+$readerDir = Join-Path $output 'readers\AnimeStudio'
+$readerBin = Join-Path $readerDir 'bin'
+$cacheDir = Join-Path $output 'build\dotnet-cache'
+$bridgeProject = Join-Path $root 'src\bridge\GameArkive.Bridge.csproj'
+
+New-Item -ItemType Directory -Path $readerDir, $cacheDir -Force | Out-Null
+
+Write-Host '正在解压 AnimeStudio 读取器...'
+Expand-Archive -LiteralPath $readerArchive -DestinationPath $readerDir -Force
+if ($PackageStage) {
+    Expand-Archive -LiteralPath $runtimeArchive -DestinationPath (Join-Path $output 'runtime')
+}
+if (-not (Test-Path -LiteralPath (Join-Path $readerBin 'AnimeStudio.dll'))) {
+    throw '读取器压缩包目录结构异常，未找到 bin\AnimeStudio.dll。'
+}
+
+# 编译器响应文件也放入工程内的短路径。构建结束恢复调用方环境。
+$buildEnv = @{
+    TEMP = $cacheDir
+    TMP = $cacheDir
+    DOTNET_CLI_HOME = $cacheDir
+    NUGET_PACKAGES = (Join-Path $cacheDir 'nuget')
+    DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+    DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = 'false'
+    DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
+    DOTNET_NOLOGO = '1'
+}
+$previous = @{}
+try {
+    foreach ($key in $buildEnv.Keys) {
+        $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+        [Environment]::SetEnvironmentVariable($key, $buildEnv[$key], 'Process')
+    }
+    Write-Host '正在编译 GameArkive.Bridge...'
+    dotnet publish $bridgeProject -c Release --no-self-contained -o $readerBin `
+        --artifacts-path (Join-Path $cacheDir 'artifacts') "-p:Version=$version" `
+        --nologo -v:minimal "-p:ReaderBin=$readerBin" -p:DebugType=None -p:DebugSymbols=false --disable-build-servers
+    if ($LASTEXITCODE -ne 0) {
+        throw "Bridge 编译失败，退出码: $LASTEXITCODE"
+    }
+}
+finally {
+    foreach ($key in $previous.Keys) {
+        [Environment]::SetEnvironmentVariable($key, $previous[$key], 'Process')
+    }
+    if (-not $PackageStage -and (Test-Path -LiteralPath $cacheDir)) {
+        $resolved = (Resolve-Path -LiteralPath $cacheDir).Path
+        if ($resolved -ne (Join-Path $root 'build\dotnet-cache')) { throw "缓存路径异常: $resolved" }
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+}
+
+$bridgeExe = Join-Path $readerBin 'GameArkive.Bridge.exe'
+if (-not (Test-Path -LiteralPath $bridgeExe)) {
+    throw "未生成目标可执行文件: $bridgeExe"
+}
+
+Write-Host "Bridge 编译完成: $bridgeExe"

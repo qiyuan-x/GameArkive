@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>GameArkive</title>
+  <link rel="icon" type="image/x-icon" href="/assets/favicon.ico">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/js/games/hsr/lightcones.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/build/three.module.min.js",
+        "three/addons/": "/vendor/three/addons/",
+        "@pixiv/three-vrm-materials-mtoon": "/vendor/mtoon/lib/three-vrm-materials-mtoon.module.min.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app-frame" class="app-frame">
+    <!-- 左侧可收起侧边栏（收起时收缩为窄图标栏，保留快捷图标） -->
+    <aside class="sidebar" aria-label="游戏与分类导航">
+      <div class="sidebar-header">
+        <div class="sidebar-brand">
+          <img src="/assets/brand.svg" alt="GameArkive" width="24" height="24">
+          <strong>GameArkive</strong>
+        </div>
+        <button id="sidebar-toggle-btn" type="button" class="icon-btn small" title="收起 / 展开侧边栏" aria-expanded="true" aria-label="收起或展开侧边栏">
+          <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
+        </button>
+      </div>
+
+      <div class="side-scroll">
+        <div class="side-group-head">
+          <span class="side-group-label">Games</span>
+          <button id="side-add-game" type="button" class="side-add-btn" title="添加游戏目录与设置" aria-label="添加游戏目录与设置">＋</button>
+        </div>
+        <div id="side-games" class="side-games"></div>
+      </div>
+    </aside>
+
+    <!-- 右侧主列 -->
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-search">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="m15.2 15.2 4.3 4.3"/></svg>
+          <input id="global-search" type="search" placeholder="搜索角色、英文名或外观…" aria-label="搜索资源">
+        </div>
+
+        <button id="theme-toggle" type="button" class="btn small ghost" title="切换浅色 / 深色主题">☀ 浅色</button>
+      </header>
+
+      <main class="shell">
+        <!-- 1. 统一浏览视图 -->
+        <section id="browser-page" class="page browser-page">
+          <div id="browser-subbar" class="browser-subbar" hidden>
+            <h1 id="browser-title" class="page-title">角色</h1>
+            <div class="filter-pills" id="browser-filters" role="group" aria-label="筛选" hidden></div>
+            <div class="browser-subbar-right">
+              <button id="browser-refresh-thumbs" type="button" class="btn small ghost" hidden>更新全部封面</button>
+              <span id="browser-count" class="count-text"></span>
+            </div>
+          </div>
+
+          <div id="browser-content"></div>
+
+          <div id="browser-empty" class="empty-card" hidden>
+            <strong id="empty-title">暂无资源</strong>
+            <p id="empty-desc">点击左侧 Games 旁的「+」添加游戏目录并扫描。</p>
+          </div>
+        </section>
+
+        <!-- 2. 沉浸式 3D 展示工作台 -->
+        <section id="studio-page" class="studio-page" hidden aria-labelledby="studio-entity-name">
+          <div class="studio-stage-wrap">
+            <div id="viewport" class="viewport" aria-label="3D 预览">
+              <div id="scene-status" class="scene-status" role="status">
+                <div class="scene-status-head">
+                  <span id="scene-status-text">正在载入模型…</span>
+                  <span id="scene-status-pct" class="scene-status-pct" hidden>0%</span>
+                </div>
+                <div id="scene-progress-wrap" class="scene-progress-track" hidden>
+                  <div id="scene-progress-fill" class="scene-progress-fill"></div>
+                </div>
+              </div>
+              <div id="lod-notice" class="lod-notice" hidden>本地缺少高精身体网格，当前以低模代理补全轮廓</div>
+
+              <!-- 左上角 3D 轴向导航球 -->
+              <canvas id="axis-gizmo" class="axis-gizmo" width="172" height="172" title="点击轴向切换视图"></canvas>
+
+              <!-- 左上角变换工具栏（选中物体/集合或存在变换记录时显示） -->
+              <div id="transform-bar" class="transform-bar" hidden>
+                <button type="button" class="tf-btn active" data-tf="translate" title="移动 (G)">移动</button>
+                <button type="button" class="tf-btn" data-tf="rotate" title="旋转 (R)">旋转</button>
+                <button type="button" class="tf-btn" data-tf="scale" title="缩放 (S)">缩放</button>
+                <span class="dock-sep"></span>
+                <button id="tf-undo-btn" type="button" class="tf-btn" title="撤回 (Ctrl+Z)" disabled>撤回</button>
+                <button id="tf-reset-btn" type="button" class="tf-btn" title="还原初始位置/旋转/缩放">还原初始</button>
+              </div>
+
+              <div id="popover-animations" class="stage-popover popover-anim" hidden>
+                <div class="popover-anim-head">
+                  <div class="popover-anim-row">
+                    <div id="action-categories" class="cat-pills" aria-label="动作分组"></div>
+                    <div class="scope-switch" role="group" aria-label="动作范围">
+                      <button id="action-scope-common" type="button" class="scope-btn active">常用</button>
+                      <button id="action-scope-all" type="button" class="scope-btn">全部</button>
+                    </div>
+                  </div>
+                  <input id="action-search" class="compact-input" type="search" placeholder="筛选动作…" aria-label="筛选动作">
+                </div>
+                <div id="action-list" class="anim-grid"></div>
+              </div>
+
+              <div id="layers-drawer" class="stage-popover layers-drawer" hidden>
+                <div class="popover-head">
+                  <strong>图层 <span id="mesh-count" class="muted"></span></strong>
+                  <div class="mini-actions">
+                    <button id="mesh-reset-pos" type="button" class="link-btn" hidden>还原初始</button>
+                    <button id="popover-layers-close" type="button" class="mini-close" aria-label="收起">×</button>
+                  </div>
+                </div>
+                <div id="mesh-list" class="popover-scroll"></div>
+              </div>
+
+              <div id="popover-view" class="stage-popover popover-side" hidden>
+                <div class="popover-head">
+                  <strong>渲染模式</strong>
+                  <button id="popover-view-close" type="button" class="mini-close" aria-label="关闭">×</button>
+                </div>
+                <div class="view-group">
+                  <span class="view-label">背景</span>
+                  <div class="view-pills">
+                    <button type="button" class="view-pill active" data-backdrop="dark">深色</button>
+                    <button type="button" class="view-pill" data-backdrop="neutral">中性灰</button>
+                    <button type="button" class="view-pill" data-backdrop="light">浅色</button>
+                    <button type="button" class="view-pill" data-backdrop="stage">游戏背景</button>
+                  </div>
+                </div>
+                <div class="view-group">
+                  <span class="view-label">渲染风格</span>
+                  <div class="view-pills render-pills">
+                    <button type="button" class="view-pill" data-render="textured">贴图</button>
+                    <button type="button" class="view-pill" data-render="toon">风格化渲染</button>
+                    <button type="button" class="view-pill" data-render="clay">白模</button>
+                    <button type="button" class="view-pill" data-render="wireframe">线框</button>
+                    <button type="button" class="view-pill" data-render="clay_wireframe">白模+线框</button>
+                  </div>
+                  <div id="outline-row" class="view-toggle-row" hidden>
+                    <span>外描边</span>
+                    <button id="toggle-outline" type="button" class="view-pill" aria-pressed="false">开启</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="dock-wrap">
+                <div id="showcase-bar" class="dock-pill dock-showcase" role="tablist" aria-label="展示视角" hidden></div>
+
+                <div id="dock-anim" class="dock-pill dock-anim" hidden>
+                  <button id="play-toggle" type="button" class="dock-btn strong" title="播放/暂停 (Space)">暂停</button>
+                  <button id="dock-anim-picker" type="button" class="dock-btn dock-picker" title="点击切换动画">静姿 ▾</button>
+                  <button id="prev-frame" type="button" class="dock-btn" title="上一帧">‹</button>
+                  <input id="timeline" type="range" min="0" max="0" step="0.001" value="0" aria-label="动画进度">
+                  <button id="next-frame" type="button" class="dock-btn" title="下一帧">›</button>
+                  <output id="time-value">0.00 / 0.00s</output>
+                  <select id="speed" class="dock-select" aria-label="播放倍速">
+                    <option value="0.5">0.5×</option>
+                    <option value="1" selected>1×</option>
+                    <option value="2">2×</option>
+                  </select>
+                  <button id="toggle-inplace" type="button" class="dock-btn" aria-pressed="true" title="原地锁定水平位移">原地</button>
+                </div>
+
+                <div class="dock-pill dock-main" role="group" aria-label="视口工具">
+                  <button id="dock-btn-view" type="button" class="dock-btn">渲染模式</button>
+                  <button id="toggle-skeleton" type="button" class="dock-btn" aria-pressed="false" title="显示骨骼">骨骼</button>
+                  <button id="layers-drawer-tab" type="button" class="dock-btn" title="展开/收起图层 (N)" aria-controls="layers-drawer" aria-expanded="false">图层</button>
+                  <span id="showcase-separator" class="dock-sep" aria-hidden="true" hidden></span>
+                  <button id="dock-btn-showcase" type="button" class="dock-btn" hidden aria-pressed="false" aria-controls="showcase-bar" title="切换展示动作与镜头">展示界面</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <aside class="studio-side" aria-label="模型信息与导出">
+            <div class="studio-side-head">
+              <span id="studio-crumb" class="muted"></span>
+              <button id="close-studio" type="button" class="icon-btn small" title="返回列表 (Esc)" aria-label="返回列表">×</button>
+            </div>
+
+            <div class="studio-side-hero">
+              <h1 id="studio-entity-name"></h1>
+              <div id="studio-entity-aka" class="studio-aka"></div>
+              <div id="studio-entity-meta" class="studio-meta"></div>
+
+              <div id="studio-export-wrap" class="menu-wrap full-wrap">
+                <button id="studio-export-btn" type="button" class="btn primary full">导出 ▾</button>
+                <div id="studio-export-menu" class="dropdown-menu full-menu" hidden>
+                  <button id="export-model-fbx" type="button" class="menu-item">导出 FBX（附带贴图）</button>
+                  <button id="export-action-fbx" type="button" class="menu-item" disabled>仅导出骨骼动画</button>
+                  <button id="export-all-tex" type="button" class="menu-item" disabled>仅导出贴图</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="studio-side-scroll">
+              <div class="side-block">
+                <div class="sub-head">
+                  <h2>模型与外观 <span id="model-count" class="muted"></span></h2>
+                </div>
+                <div id="model-list" class="variant-list"></div>
+              </div>
+
+              <div class="side-block">
+                <div class="sub-head">
+                  <h2>贴图 <span id="texture-count" class="muted"></span></h2>
+                  <div class="scope-switch" role="group" aria-label="贴图分类">
+                    <button id="tex-tab-base" type="button" class="scope-btn active">BaseColor</button>
+                    <button id="tex-tab-other" type="button" class="scope-btn">其他</button>
+                  </div>
+                </div>
+                <div id="texture-grid" class="texture-grid"></div>
+              </div>
+            </div>
+          </aside>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 游戏库与设置弹窗（统一由侧边栏「+」进入，无冗余扫描勾选项） -->
+  <div id="library-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="library-modal-title">
+    <div class="modal-dialog library-dialog">
+      <div class="modal-head">
+        <h2 id="library-modal-title">设置 <small class="muted" id="app-version"></small></h2>
+        <button id="library-modal-close" type="button" class="btn small ghost">关闭</button>
+      </div>
+
+      <div class="modal-content">
+        <section class="modal-section">
+          <span class="scope-title">已添加的游戏目录</span>
+          <div id="saved-libraries-list" class="saved-libs"></div>
+        </section>
+
+        <section class="modal-section divider-top">
+          <span class="scope-title">添加游戏目录</span>
+          <div class="field-row">
+            <input id="source-path" placeholder="选择游戏安装目录">
+            <button id="choose-source" type="button" class="btn">浏览</button>
+            <button id="start-scan" type="button" class="btn primary">扫描</button>
+            <button id="cancel-scan" type="button" class="btn danger" hidden>取消</button>
+          </div>
+
+          <div id="scan-progress-wrap" class="progress-wrap" hidden>
+            <div class="progress-track"><div id="scan-progress-bar" class="progress-fill"></div></div>
+          </div>
+          <div id="library-status" class="status-box" role="status" hidden></div>
+        </section>
+
+        <section class="modal-section row-line">
+          <div class="row-text">
+            <strong>默认导出目录</strong>
+            <span id="stat-export-dir" class="muted path-text">每次导出时选择文件夹</span>
+          </div>
+          <div class="row-actions">
+            <button id="reset-export-dir" type="button" class="btn small ghost" hidden>每次选择</button>
+            <button id="change-export-dir" type="button" class="btn small">选择目录</button>
+          </div>
+        </section>
+
+        <section class="modal-section row-line">
+          <div class="row-text">
+            <strong>所有游戏库</strong>
+            <span class="muted">缓存和数据占用 <strong id="stat-cache">—</strong></span>
+            <span id="stat-cache-dir" class="muted path-text"></span>
+          </div>
+          <div class="row-actions">
+            <button id="open-cache-dir" type="button" class="btn small ghost">打开目录</button>
+            <button id="clear-cache" type="button" class="btn small">清除缓存和数据</button>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- 图片灯箱 -->
+  <div id="lightbox" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <div>
+          <h2 id="lightbox-title"></h2>
+          <span id="lightbox-meta" class="muted"></span>
+        </div>
+        <div class="modal-actions">
+          <button id="lightbox-export" type="button" class="btn small primary">导出 PNG</button>
+          <button id="lightbox-close" type="button" class="btn small ghost">关闭</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <img id="lightbox-img" alt="图片预览">
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" role="status" hidden></div>
+
+  <script type="module">
+    async function bootApp() {
+      let lastError = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await import(attempt === 0 ? '/js/main.js' : `/js/main.js?retry=${attempt}`);
+          return;
+        } catch (error) {
+          lastError = error;
+          await new Promise(resolve => setTimeout(resolve, 180 * (attempt + 1)));
+        }
+      }
+      const host = document.getElementById('browser-content');
+      if (host) {
+        host.textContent = '界面载入失败：' + (lastError?.message || String(lastError || '未知错误'));
+      }
+    }
+    bootApp();
+  </script>
+</body>
+</html>

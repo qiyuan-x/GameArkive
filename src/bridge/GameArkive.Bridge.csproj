@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <UseAppHost>true</UseAppHost>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="AnimeStudio" HintPath="$(ReaderBin)\AnimeStudio.dll" />
+    <Reference Include="AnimeStudio.Utility" HintPath="$(ReaderBin)\AnimeStudio.Utility.dll" />
+    <Reference Include="AnimeStudio.FBXWrapper" HintPath="$(ReaderBin)\AnimeStudio.FBXWrapper.dll" />
+    <Reference Include="SkiaSharp" HintPath="$(ReaderBin)\SkiaSharp.dll" />
+  </ItemGroup>
+</Project>

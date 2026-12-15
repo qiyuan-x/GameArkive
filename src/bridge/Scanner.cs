@@ -1,0 +1,436 @@
+using AnimeStudio;
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
+
+namespace GameArkive.Bridge;
+
+internal static class Scanner
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void BuildIndex(string[] args)
+    {
+        var sourceRoot = Path.GetFullPath(args[1]);
+        var listFile = Path.GetFullPath(args[2]);
+        var outputDir = Path.GetFullPath(args[3]);
+        var specPath = Path.GetFullPath(args[4]);
+        var existingMapBin = args.Length >= 6 && args[5] != "-" ? Path.GetFullPath(args[5]) : null;
+        var removeListFile = args.Length >= 7 && args[6] != "-" ? Path.GetFullPath(args[6]) : null;
+
+        var spec = CompiledScanSpec.LoadFromFile(specPath);
+        var corePaths = spec.CoreBodyPaths.Select(UnityCrc32).ToHashSet();
+
+        var files = File.ReadAllLines(listFile)
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(Path.GetFullPath)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        foreach (var file in files)
+        {
+            var rel = Path.GetRelativePath(sourceRoot, file);
+            if (Path.IsPathRooted(rel) || rel == ".." || rel.StartsWith(".." + Path.DirectorySeparatorChar) || !File.Exists(file))
+                throw new InvalidDataException($"资源文件不在游戏目录或已不存在：{file}");
+        }
+
+        Directory.CreateDirectory(outputDir);
+        Directory.SetCurrentDirectory(outputDir);
+        Logger.Default = new QuietErrorLogger();
+        Logger.Flags = LoggerEvent.Error;
+
+        var game = GameResolver.Resolve(spec.GameType);
+        var entriesBag = new ConcurrentBag<ScannedEntry>();
+        var auxBag = new ConcurrentBag<AuxCabEntry>();
+        var cabBag = new ConcurrentBag<ScannedCab>();
+        var failures = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        int total = files.Length;
+        int done = 0;
+        int matched = 0;
+        long lastReportTick = Environment.TickCount64;
+        var reportLock = new object();
+
+        void ReportProgress(bool force)
+        {
+            var now = Environment.TickCount64;
+            if (!force && now - Volatile.Read(ref lastReportTick) < 150) return;
+            lock (reportLock)
+            {
+                if (!force && now - lastReportTick < 150) return;
+                lastReportTick = now;
+                Console.WriteLine($"PROGRESS {Volatile.Read(ref done)}/{total} {Volatile.Read(ref matched)}");
+                Console.Out.Flush();
+            }
+        }
+
+        ReportProgress(true);
+
+        if (total > 0)
+        {
+            var threads = Math.Clamp(Environment.ProcessorCount - 1, 2, 16);
+            Parallel.ForEach(
+                files,
+                new ParallelOptions { MaxDegreeOfParallelism = threads },
+                () => new AssetsManager { Game = game, Silent = true, SkipProcess = true, ResolveDependencies = false },
+                (file, _, mgr) =>
+                {
+                    try
+                    {
+                        // 底层可能静默跳过被占用的包。先检查可读性，再区分无匹配和读取失败。
+                        File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete).Dispose();
+                        // 适配器已列出完整的包路径。默认重载每次都会遍历同级目录查找分片。
+                        mgr.LoadFiles([file], mergeSplitAssets: false);
+                        var relPath = Path.GetRelativePath(sourceRoot, file);
+                        var relPosix = relPath.Replace('\\', '/');
+                        var localEntries = new List<ScannedEntry>();
+                        var localAux = new List<AuxCabEntry>();
+                        var localCabs = new List<ScannedCab>();
+
+                        foreach (var sf in mgr.assetsFileList)
+                        {
+                            var deps = new List<string>(sf.m_Externals.Count);
+                            var depSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            foreach (var ext in sf.m_Externals)
+                            {
+                                if (!string.IsNullOrEmpty(ext.fileName) && depSet.Add(ext.fileName))
+                                    deps.Add(ext.fileName);
+                            }
+                            localCabs.Add(new ScannedCab(sf.fileName, relPath, sf.offset, deps));
+
+                            Dictionary<string, int>? auxRankInCab = null;
+                            ModelMeshIndex? meshes = null;
+
+                            foreach (var info in sf.m_Objects)
+                            {
+                                var cid = (ClassIDType)info.classID;
+
+                                if (cid == ClassIDType.GameObject && spec.WantGameObjects)
+                                {
+                                    var (name, comps) = ReadGameObjectNameAndComps(sf, info);
+                                    if (string.IsNullOrEmpty(name)) continue;
+
+                                    string? scopeTag = MatchScope(spec.GameObjectRules, "GameObject", name);
+                                    if (scopeTag == null) continue;
+                                    meshes ??= new ModelMeshIndex(sf, game, spec.AuxMesh);
+                                    var (direct, keys) = meshes.Inspect(info);
+                                    if (!direct && keys == null) continue;
+
+                                    localEntries.Add(new ScannedEntry(
+                                        Name: name,
+                                        Source: relPosix,
+                                        PathID: info.m_PathID,
+                                        Type: "GameObject",
+                                        Scope: scopeTag,
+                                        Cab: sf.fileName,
+                                        Offset: sf.offset,
+                                        Comps: comps,
+                                        NeedsMesh: !direct,
+                                        MeshKeys: keys));
+                                }
+                                else if (cid == ClassIDType.AnimationClip && spec.WantAnimationClips)
+                                {
+                                    var name = ReadNamedObjectName(sf, info);
+                                    if (string.IsNullOrEmpty(name)) continue;
+
+                                    string? scopeTag = MatchScope(spec.AnimationClipRules, "AnimationClip", name);
+                                    if (scopeTag == null) continue;
+
+                                    var (dur, trCount, coreBones, frames) = ReadClipSignature(sf, info, game, corePaths);
+                                    localEntries.Add(new ScannedEntry(
+                                        Name: name,
+                                        Source: relPosix,
+                                        PathID: info.m_PathID,
+                                        Type: "AnimationClip",
+                                        Scope: scopeTag,
+                                        Cab: sf.fileName,
+                                        Offset: sf.offset,
+                                        Comps: 0,
+                                        Duration: dur,
+                                        Tracks: trCount,
+                                        CoreBones: coreBones,
+                                        Frames: frames));
+                                }
+                                else if ((cid == ClassIDType.Mesh || cid == ClassIDType.Avatar) && spec.WantAuxMesh)
+                                {
+                                    var name = ReadNamedObjectName(sf, info);
+                                    if (string.IsNullOrEmpty(name)) continue;
+                                    if (cid == ClassIDType.Mesh && spec.AuxMesh.ShouldSkipLodMesh(name))
+                                        continue;
+
+                                    var key = spec.AuxMesh.ExtractKey(name);
+                                    if (key != null)
+                                    {
+                                        int rank = cid == ClassIDType.Avatar ? 1 : (spec.AuxMesh.IsLodName(name) ? 2 : 0);
+                                        auxRankInCab ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                                        if (!auxRankInCab.TryGetValue(key, out var prevRank) || rank < prevRank)
+                                            auxRankInCab[key] = rank;
+                                    }
+                                }
+                                else if ((cid == ClassIDType.Texture2D || cid == ClassIDType.Sprite) && spec.WantImages)
+                                {
+                                    var name = ReadNamedObjectName(sf, info);
+                                    if (string.IsNullOrEmpty(name)) continue;
+                                    var typeName = cid == ClassIDType.Sprite ? "Sprite" : "Texture2D";
+                                    string? scopeTag = MatchScope(spec.ImageRules, typeName, name);
+                                    if (scopeTag == null) continue;
+                                    var (width, height) = cid == ClassIDType.Texture2D
+                                        ? ReadTextureSize(sf, info, game) : (0, 0);
+
+                                    localEntries.Add(new ScannedEntry(
+                                        Name: name,
+                                        Source: relPosix,
+                                        PathID: info.m_PathID,
+                                        Type: typeName,
+                                        Scope: scopeTag,
+                                        Cab: sf.fileName,
+                                        Offset: sf.offset,
+                                        Comps: 0,
+                                        Width: width,
+                                        Height: height));
+                                }
+                            }
+
+                            if (auxRankInCab != null)
+                            {
+                                foreach (var kv in auxRankInCab)
+                                    localAux.Add(new AuxCabEntry(kv.Key, relPosix, sf.offset, sf.fileName, kv.Value));
+                            }
+                        }
+
+                        foreach (var c in localCabs) cabBag.Add(c);
+                        foreach (var e in localEntries) entriesBag.Add(e);
+                        foreach (var a in localAux) auxBag.Add(a);
+                        if (localEntries.Count > 0) Interlocked.Add(ref matched, localEntries.Count);
+                    }
+                    catch (Exception ex)
+                    {
+                        var source = Path.GetRelativePath(sourceRoot, file);
+                        failures[source] = ex.Message;
+                        Console.Error.WriteLine($"读取失败：{source}：{ex.Message}");
+                    }
+                    finally
+                    {
+                        mgr.Clear();
+                        Interlocked.Increment(ref done);
+                        ReportProgress(false);
+                    }
+                    return mgr;
+                },
+                mgr => mgr.Clear());
+        }
+
+        ReportProgress(true);
+        Console.WriteLine("PHASE saving");
+        Console.Out.Flush();
+
+        var catalogPath = Path.Combine(outputDir, "catalog.json");
+        using (var fs = File.Create(catalogPath))
+        using (var writer = new Utf8JsonWriter(fs))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("GameType", spec.GameType);
+            writer.WriteNumber("MeshSchema", 1);
+            writer.WriteStartArray("FailedSources");
+            foreach (var failed in failures.Keys.Order(StringComparer.OrdinalIgnoreCase))
+                writer.WriteStringValue(failed.Replace('\\', '/'));
+            writer.WriteEndArray();
+            writer.WriteStartArray("AssetEntries");
+            foreach (var e in entriesBag)
+            {
+                writer.WriteStartObject();
+                writer.WriteString("Name", e.Name);
+                writer.WriteString("Source", e.Source);
+                writer.WriteNumber("PathID", e.PathID);
+                writer.WriteString("Type", e.Type);
+                writer.WriteString("Scope", e.Scope);
+                writer.WriteString("Cab", e.Cab);
+                writer.WriteNumber("Offset", e.Offset);
+                writer.WriteNumber("Comps", e.Comps);
+                if (e.NeedsMesh) writer.WriteBoolean("NeedsMesh", true);
+                if (e.MeshKeys is { Length: > 0 })
+                {
+                    writer.WriteStartArray("MeshKeys");
+                    foreach (var key in e.MeshKeys) writer.WriteStringValue(key);
+                    writer.WriteEndArray();
+                }
+                if (e.Width > 0 && e.Height > 0)
+                {
+                    writer.WriteNumber("Width", e.Width);
+                    writer.WriteNumber("Height", e.Height);
+                }
+                if (e.Duration >= 0f)
+                {
+                    writer.WriteNumber("Duration", MathF.Round(e.Duration, 3));
+                    writer.WriteNumber("Tracks", e.Tracks);
+                    writer.WriteNumber("CoreBones", e.CoreBones);
+                    writer.WriteNumber("Frames", e.Frames);
+                }
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+            writer.WriteStartArray("AuxCabs");
+            foreach (var a in auxBag)
+            {
+                writer.WriteStartObject();
+                writer.WriteString("Key", a.Key);
+                writer.WriteString("Source", a.Source);
+                writer.WriteNumber("Offset", a.Offset);
+                writer.WriteString("Cab", a.Cab);
+                writer.WriteNumber("Rank", a.Rank);
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+
+        var removePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (removeListFile != null && File.Exists(removeListFile))
+        {
+            foreach (var line in File.ReadAllLines(removeListFile))
+            {
+                var trimmed = line.Trim();
+                if (!string.IsNullOrEmpty(trimmed))
+                    removePaths.Add(trimmed.Replace('/', Path.DirectorySeparatorChar));
+            }
+        }
+        foreach (var file in files)
+        {
+            var source = Path.GetRelativePath(sourceRoot, file);
+            if (!failures.ContainsKey(source)) removePaths.Add(source);
+        }
+
+        CabMapLookup.WriteCabMap(sourceRoot, outputDir, "catalog", existingMapBin, removePaths, cabBag);
+    }
+
+    private static string? MatchScope(CompiledRule[] rules, string typeName, string assetName)
+    {
+        foreach (var rule in rules)
+        {
+            if (rule.Matches(typeName, assetName))
+                return rule.Scope;
+        }
+        return null;
+    }
+
+    private static uint UnityCrc32(string value)
+    {
+        var bytes = Encoding.UTF8.GetBytes(value);
+        uint crc = 0xFFFFFFFFu;
+        foreach (byte b in bytes)
+        {
+            crc ^= b;
+            for (int i = 0; i < 8; i++)
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
+        }
+        return ~crc;
+    }
+
+    // 读取 AnimationClip 客观物理签名，不解压 ACL 曲线也不将缓冲区固定到 POH。
+    private static (float duration, int tracks, int coreBones, int frames) ReadClipSignature(
+        SerializedFile sf, ObjectInfo info, Game game, HashSet<uint> corePaths)
+    {
+        AnimationClip? clip = null;
+        try
+        {
+            clip = new AnimationClip(new ObjectReader(sf.reader, sf, info, game));
+        }
+        catch
+        {
+            clip = null;
+        }
+        clip ??= AnimationReader.TryFallback(sf, info, game);
+        if (clip == null) return (0f, 0, 0, 0);
+
+        var muscle = clip.m_MuscleClip;
+        float duration = muscle != null ? MathF.Max(0f, muscle.m_StopTime - muscle.m_StartTime) : 0f;
+
+        var gbs = clip.m_ClipBindingConstant?.genericBindings;
+        int tracks = 0;
+        int coreBones = 0;
+        if (gbs != null && gbs.Count > 0)
+        {
+            HashSet<uint>? hitCore = null;
+            foreach (var gb in gbs)
+            {
+                if (gb.typeID != ClassIDType.Transform) continue;
+                tracks++;
+                if (corePaths.Contains(gb.path))
+                {
+                    hitCore ??= new HashSet<uint>();
+                    hitCore.Add(gb.path);
+                }
+            }
+            coreBones = hitCore?.Count ?? 0;
+        }
+        else
+        {
+            tracks = (clip.m_RotationCurves?.Count ?? 0)
+                + (clip.m_PositionCurves?.Count ?? 0)
+                + (clip.m_EulerCurves?.Count ?? 0)
+                + (clip.m_ScaleCurves?.Count ?? 0);
+        }
+
+        int frames = muscle?.m_Clip?.m_DenseClip?.m_FrameCount ?? 0;
+        if (frames <= 0 && duration > 0.001f)
+        {
+            bool hasAcl = (muscle?.m_Clip?.m_ACLClip as MHYACLClip)?.m_ClipData?.Length > 0;
+            bool hasStream = (muscle?.m_Clip?.m_StreamedClip?.data?.Length ?? 0) > 2;
+            bool hasLegacy = (clip.m_RotationCurves?.Count ?? 0) + (clip.m_PositionCurves?.Count ?? 0)
+                + (clip.m_EulerCurves?.Count ?? 0) + (clip.m_ScaleCurves?.Count ?? 0) > 0;
+            if (hasAcl || hasStream || hasLegacy)
+                frames = (int)MathF.Round(duration * MathF.Max(clip.m_SampleRate, 30f)) + 1;
+        }
+        return (duration, tracks, coreBones, frames);
+    }
+
+    private static string ReadNamedObjectName(SerializedFile sf, ObjectInfo info)
+    {
+        try
+        {
+            var reader = sf.reader;
+            reader.Position = info.byteStart;
+            if (info.byteSize < 4) return "";
+            int len = reader.ReadInt32();
+            if (len <= 0 || len > 512 || 4 + len > info.byteSize) return "";
+            return Encoding.UTF8.GetString(reader.ReadBytes(len));
+        }
+        catch { return ""; }
+    }
+
+    // 同名资源可能同时有图标、预览和大图。只读取纹理元数据，不解码像素。
+    private static (int, int) ReadTextureSize(SerializedFile sf, ObjectInfo info, Game game)
+    {
+        try
+        {
+            var texture = new Texture2D(new ObjectReader(sf.reader, sf, info, game));
+            return (texture.m_Width, texture.m_Height);
+        }
+        catch
+        {
+            // 旧版或特殊格式仍保留名称与位置，预览时再尝试读取。
+            return (0, 0);
+        }
+    }
+
+    private static (string name, int comps) ReadGameObjectNameAndComps(SerializedFile sf, ObjectInfo info)
+    {
+        try
+        {
+            var reader = sf.reader;
+            reader.Position = info.byteStart;
+            if (info.byteSize < 12) return ("", 0);
+            int compCount = reader.ReadInt32();
+            if (compCount < 0 || compCount > 10000) return ("", 0);
+            bool isNewUnity = sf.version.Length >= 2 && (sf.version[0] > 5 || (sf.version[0] == 5 && sf.version[1] >= 5));
+            int stride = isNewUnity ? 12 : 16;
+            long namePos = info.byteStart + 4 + (long)compCount * stride + 4;
+            if (namePos + 4 > info.byteStart + info.byteSize) return ("", compCount);
+            reader.Position = namePos;
+            int len = reader.ReadInt32();
+            if (len <= 0 || len > 512 || namePos + 4 + len > info.byteStart + info.byteSize) return ("", compCount);
+            return (Encoding.UTF8.GetString(reader.ReadBytes(len)), compCount);
+        }
+        catch { return ("", 0); }
+    }
+}

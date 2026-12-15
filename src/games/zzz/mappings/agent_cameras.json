@@ -1,0 +1,327 @@
+{
+  "_说明": "按内部代号、variants 外观键和镜头匹配。角度用度，span、drop、shift 为模型高度的倍数。",
+  "Alice": {
+    "skill1": {"yaw": 116, "pitch": -18, "span": 0.45, "drop": 0.078, "shift": -0.027, "roll": 3},
+    "equip": {"yaw": 244, "pitch": 20, "span": 0.391, "drop": 0.047, "shift": -0.024, "roll": 1}
+  },
+  "Anbi": {
+    "detail": {"yaw": 13, "pitch": 0, "span": 0.768, "drop": 0.145},
+    "skill1": {"yaw": 65, "pitch": -21, "span": 0.489, "drop": 0.097, "shift": 0.008, "roll": 7},
+    "equip": {"yaw": 269, "pitch": 21, "span": 0.401, "drop": 0.087, "shift": 0.019, "roll": 12}
+  },
+  "Anton": {
+    "skill1": {"yaw": 98, "pitch": -17, "span": 0.426, "drop": 0.102, "shift": 0.026, "roll": 7},
+    "equip": {"yaw": 225, "pitch": 15, "span": 0.381, "drop": 0.06, "shift": 0.027, "roll": -13}
+  },
+  "Aokaku": {
+    "skill1": {"yaw": 163, "pitch": -25, "span": 0.478, "drop": 0.116, "shift": -0.022, "roll": 4},
+    "equip": {"yaw": 211, "pitch": 22, "span": 0.409, "drop": 0.069, "shift": 0.01, "roll": 10},
+    "skill2": {"yaw": 138, "pitch": -12, "span": 0.412, "drop": 0.109, "shift": 0.047}
+  },
+  "Aria": {
+    "model": "primary",
+    "select": {"yaw": 0, "pitch": 0, "span": 1.15, "drop": 0.313},
+    "skill1": {"yaw": 217, "pitch": 33, "span": 0.418, "drop": 0.056, "shift": 0.052, "roll": -6},
+    "equip": {"yaw": 116, "pitch": -24, "span": 0.534, "drop": 0.128, "shift": 0.031, "roll": 5},
+    "skill2": {"yaw": 198, "pitch": 39, "span": 0.434, "drop": 0.053, "shift": 0.019, "roll": 5}
+  },
+  "Astra": {
+    "skill1": {"yaw": 229, "pitch": -20, "span": 0.476, "drop": 0.136, "shift": -0.058, "roll": 7},
+    "equip": {"yaw": 143, "pitch": 37, "span": 0.333, "drop": 0.039, "shift": 0.012, "roll": 12},
+    "skill2": {"yaw": 190, "pitch": -5, "span": 0.366, "drop": 0.057, "shift": 0.04, "roll": -4}
+  },
+  "Azural": {
+    "detail": {"yaw": 6, "pitch": 0, "span": 0.786, "drop": 0.126},
+    "skill1": {"yaw": 102, "pitch": -29, "span": 0.624, "drop": 0.143, "shift": 0.006, "roll": -6},
+    "equip": {"yaw": 226, "pitch": 28, "span": 0.417, "drop": 0.064, "shift": -0.006, "roll": 4}
+  },
+  "BanYue": {
+    "skill1": {"yaw": 96, "pitch": -21, "span": 0.483, "drop": 0.101, "shift": 0.01},
+    "equip": {"yaw": 298, "pitch": 16, "span": 0.412, "drop": 0.099}
+  },
+  "Ben": {
+    "select": {"yaw": 0, "pitch": 0, "span": 1.17, "drop": 0.291},
+    "detail": {"yaw": 0, "pitch": 0, "span": 0.718, "drop": 0.19},
+    "skill1": {"yaw": 116, "pitch": -31, "span": 0.53, "drop": 0.125, "shift": 0.014, "roll": 7},
+    "equip": {"yaw": 123, "pitch": -5, "span": 0.52, "drop": 0.133, "shift": 0.013, "roll": 5}
+  },
+  "Billy": {
+    "skill1": {"yaw": -27, "pitch": -21, "span": 0.432, "drop": 0.093, "shift": 0.024, "roll": 4},
+    "equip": {"yaw": 243, "pitch": 27, "span": 0.38, "drop": 0.093, "shift": -0.023, "roll": 8}
+  },
+  "Brujas": {
+    "detail": {"yaw": 0, "pitch": 0, "span": 0.855, "drop": 0.142},
+    "skill1": {"yaw": 189, "pitch": -9, "span": 0.39, "drop": 0.076, "shift": 0.031, "roll": -12},
+    "equip": {"yaw": 126, "pitch": 20, "span": 0.333, "drop": 0.05, "shift": 0.016}
+  },
+  "Burnice": {
+    "skill1": {"yaw": 95, "pitch": -25, "span": 0.513, "drop": 0.094, "shift": 0.02, "roll": -5},
+    "equip": {"yaw": 357, "pitch": 24, "span": 0.381, "drop": 0.072},
+    "skill2": {"yaw": 115, "pitch": 14, "span": 0.388, "drop": 0.056, "shift": 0.022, "roll": -8}
+  },
+  "Caesar": {
+    "detail": {"yaw": 16, "pitch": 0, "span": 0.711, "drop": 0.156},
+    "skill1": {"yaw": 108, "pitch": 7, "span": 0.411, "drop": 0.098, "shift": 0.017, "roll": 8},
+    "equip": {"yaw": 253, "pitch": 8, "span": 0.368, "drop": 0.058, "shift": 0.007, "roll": -7},
+    "skill2": {"yaw": 113, "pitch": 16, "span": 0.392, "drop": 0.063, "shift": 0.004, "roll": -6}
+  },
+  "Cissia": {
+    "skill1": {"yaw": 170, "pitch": -16, "span": 0.486, "drop": 0.093, "shift": -0.03, "roll": -11},
+    "equip": {"yaw": 229, "pitch": 33, "span": 0.368, "drop": 0.036, "shift": 0.014, "roll": 28}
+  },
+  "Clara": {
+    "skill1": {"yaw": 137, "pitch": -25, "span": 0.46, "drop": 0.098, "shift": 0.005, "roll": -14},
+    "equip": {"yaw": 211, "pitch": 14, "span": 0.401, "drop": 0.066, "shift": 0.03, "roll": -9},
+    "skill2": {"yaw": 123, "pitch": 18, "span": 0.369, "drop": 0.05, "shift": 0.011, "roll": -5}
+  },
+  "Claret": {
+    "select": {"yaw": 330},
+    "skill1": {"yaw": 142, "pitch": -13, "span": 0.54, "drop": 0.11},
+    "equip": {"yaw": 74, "pitch": 16, "span": 0.45, "drop": 0.076}
+  },
+  "Corin": {
+    "skill1": {"yaw": 58, "pitch": -26, "span": 0.486, "drop": 0.132, "shift": 0.037, "roll": 7},
+    "equip": {"yaw": 243, "pitch": 17, "span": 0.468, "drop": 0.115, "shift": 0.008}
+  },
+  "Ellen": {
+    "detail": {"yaw": 18, "pitch": 0, "span": 0.75, "drop": 0.14},
+    "skill1": {"yaw": 120, "pitch": -35, "span": 0.603, "drop": 0.141, "shift": 0.043, "roll": 13},
+    "equip": {"yaw": 239, "pitch": 46, "span": 0.477, "drop": 0.096, "shift": 0.021, "roll": -8},
+    "skill2": {"yaw": 124, "pitch": -23, "span": 0.414, "drop": 0.072, "shift": -0.007, "roll": -8}
+  },
+  "Evelyn": {
+    "skill1": {"yaw": 112, "pitch": -15, "span": 0.448, "drop": 0.097, "shift": -0.021},
+    "equip": {"yaw": 253, "pitch": -16, "span": 0.424, "drop": 0.078, "shift": -0.016},
+    "skill2": {"yaw": 112, "pitch": 6, "span": 0.351, "drop": 0.049, "shift": -0.022, "roll": -8}
+  },
+  "Harumasa": {
+    "skill1": {"yaw": 114, "pitch": -23, "span": 0.512, "drop": 0.086, "shift": 0.044, "roll": -3},
+    "equip": {"yaw": 218, "pitch": 19, "span": 0.393, "drop": 0.053, "shift": 0.023, "roll": -8}
+  },
+  "HugoVlad": {
+    "skill1": {"yaw": 246, "pitch": -28, "span": 0.417, "drop": 0.075, "shift": 0.026, "roll": 12},
+    "equip": {"yaw": 106, "pitch": 20, "span": 0.358, "drop": 0.053, "shift": 0.018, "roll": 11}
+  },
+  "JaneDoe": {
+    "skill1": {"yaw": 187, "pitch": -21, "span": 0.476, "drop": 0.095, "shift": 0.06, "roll": 7},
+    "equip": {"yaw": 120, "pitch": 22, "span": 0.377, "drop": 0.056, "shift": -0.03, "roll": 8},
+    "skill2": {"yaw": 144, "pitch": -18, "span": 0.426, "drop": 0.076, "shift": -0.01, "roll": 2}
+  },
+  "Jufufu": {
+    "detail": {"yaw": 10, "pitch": 1, "span": 0.855, "drop": 0.168},
+    "skill1": {"yaw": 122, "pitch": -23, "span": 0.481, "drop": 0.104, "shift": -0.057, "roll": 7},
+    "equip": {"yaw": 264, "pitch": 29, "span": 0.348, "drop": 0.036, "shift": 0.003, "roll": 13}
+  },
+  "Kafka": {
+    "skill1": {"yaw": 196, "pitch": -12, "span": 0.55, "drop": 0.11, "shift": 0.015},
+    "equip": {"yaw": 141, "pitch": 13, "span": 0.43, "drop": 0.072, "shift": 0.01, "roll": -7}
+  },
+  "Lighter": {
+    "select": {"yaw": 0, "pitch": 0, "span": 1.11, "drop": 0.297},
+    "detail": {"yaw": 12, "pitch": 0, "span": 0.797, "drop": 0.144},
+    "skill1": {"yaw": 107, "pitch": 20, "span": 0.368, "drop": 0.049, "shift": 0.024},
+    "equip": {"yaw": 241, "pitch": 14, "span": 0.4, "drop": 0.07, "shift": -0.019},
+    "skill2": {"yaw": 137, "pitch": -24, "span": 0.385, "drop": 0.077}
+  },
+  "Lisa": {
+    "skill1": {"yaw": 148, "pitch": -8, "span": 0.393, "drop": 0.073, "shift": -0.015, "roll": 8},
+    "equip": {"yaw": 262, "pitch": 33, "span": 0.425, "drop": 0.072, "shift": 0.013, "roll": 12},
+    "skill2": {"yaw": 115, "pitch": -1, "span": 0.36, "drop": 0.046, "shift": 0.008, "roll": 1}
+  },
+  "Longinus": {
+    "skill1": {"yaw": 67, "pitch": -22, "span": 0.415, "drop": 0.071, "shift": -0.011, "roll": 7},
+    "equip": {"yaw": 314, "pitch": 37, "span": 0.39, "drop": 0.078, "roll": 18}
+  },
+  "Lucia": {
+    "model": "primary",
+    "skill1": {"yaw": 237, "pitch": -10, "span": 0.469, "drop": 0.158, "shift": -0.023, "roll": 4},
+    "equip": {"yaw": 158, "pitch": 17, "span": 0.394, "drop": 0.047, "shift": 0.015, "roll": -1}
+  },
+  "Lucy": {
+    "detail": {"yaw": 11, "pitch": 0, "span": 0.794, "drop": 0.106},
+    "skill1": {"yaw": 209, "pitch": -31, "span": 0.437, "drop": 0.064, "shift": -0.023, "roll": 22},
+    "equip": {"yaw": 78, "pitch": 16, "span": 0.359, "drop": 0.05, "shift": -0.016, "roll": 3}
+  },
+  "Lycaon": {
+    "detail": {"yaw": 8, "pitch": 0, "span": 0.674, "drop": 0.156},
+    "skill1": {"yaw": 102, "pitch": -30, "span": 0.428, "drop": 0.08, "shift": -0.032, "roll": 8},
+    "equip": {"yaw": 188, "pitch": 22, "span": 0.376, "drop": 0.045, "shift": -0.014, "roll": 9}
+  },
+  "NangongYu": {
+    "skill1": {"yaw": 221, "pitch": -4, "span": 0.48, "drop": 0.079, "shift": 0.016, "roll": 3},
+    "equip": {"yaw": 176, "pitch": 40, "span": 0.392, "drop": 0.025, "shift": 0.005, "roll": -4}
+  },
+  "Norano": {
+    "detail": {"yaw": 5, "pitch": 0, "span": 0.66, "drop": 0.182},
+    "skill1": {"yaw": 220, "pitch": -1, "span": 0.378, "drop": 0.109, "shift": -0.039, "roll": -4},
+    "equip": {"yaw": 173, "pitch": 13, "span": 0.359, "drop": 0.102, "shift": 0.021, "roll": -14}
+  },
+  "Norma": {
+    "model": "primary",
+    "skill1": {"yaw": 81, "pitch": -22, "span": 0.543, "drop": 0.084, "shift": 0.033, "roll": 6},
+    "equip": {"yaw": 230, "pitch": 22, "span": 0.411, "drop": 0.064, "shift": -0.016, "roll": 8}
+  },
+  "Nostradamus": {
+    "skill1": {"yaw": 131, "pitch": -20, "span": 0.437, "drop": 0.083, "shift": 0.034, "roll": 14},
+    "equip": {"yaw": 213, "pitch": 19, "span": 0.365, "drop": 0.057, "shift": 0.016, "roll": -7}
+  },
+  "OokumaMari": {
+    "skill1": {"yaw": 121, "pitch": -16, "span": 0.458, "drop": 0.107, "shift": 0.03, "roll": 5},
+    "equip": {"yaw": 257, "pitch": 29, "span": 0.422, "drop": 0.08, "shift": 0.016, "roll": 6},
+    "skill2": {"yaw": 143, "pitch": -6, "span": 0.452, "drop": 0.091, "shift": 0.012, "roll": 4}
+  },
+  "PanYinhu": {
+    "detail": {"yaw": 0, "pitch": 0, "span": 0.68, "drop": 0.166},
+    "skill1": {"yaw": 222, "pitch": -16, "span": 0.482, "drop": 0.144, "shift": 0.015},
+    "equip": {"yaw": 117, "pitch": 19, "span": 0.367, "drop": 0.036, "shift": 0.006, "roll": 10}
+  },
+  "Pheony": {
+    "skill1": {"yaw": 218, "pitch": -13, "span": 0.53, "drop": 0.103},
+    "equip": {"yaw": 122, "pitch": 16, "span": 0.43, "drop": 0.074}
+  },
+  "Promeia": {
+    "detail": {"yaw": 7, "pitch": 0, "span": 0.774, "drop": 0.155},
+    "skill1": {"yaw": 126, "pitch": -16, "span": 0.4, "drop": 0.092, "shift": -0.053, "roll": 11},
+    "equip": {"yaw": 231, "pitch": 14, "span": 0.384, "drop": 0.045, "shift": 0.015, "roll": 8}
+  },
+  "Pryce": {
+    "model": "primary",
+    "select": {"yaw": 30},
+    "skill1": {"yaw": 79, "pitch": -13, "span": 0.58, "drop": 0.11},
+    "equip": {"yaw": 275, "pitch": 17, "span": 0.44, "drop": 0.072}
+  },
+  "Pulchra": {
+    "detail": {"yaw": 16, "pitch": 0, "span": 0.729, "drop": 0.142},
+    "skill1": {"yaw": 131, "pitch": -22, "span": 0.491, "drop": 0.098, "shift": 0.034, "roll": 6},
+    "equip": {"yaw": 91, "pitch": 9, "span": 0.39, "drop": 0.067, "shift": 0.028, "roll": -3}
+  },
+  "Pyrois": {
+    "model": "primary",
+    "detail": {"yaw": 0, "pitch": 0, "span": 0.712, "drop": 0.154},
+    "skill1": {"yaw": 226, "pitch": -22, "span": 0.452, "drop": 0.121},
+    "equip": {"yaw": 95, "pitch": 22, "span": 0.404, "drop": 0.094, "shift": 0.021, "roll": -8}
+  },
+  "QingYi": {
+    "skill1": {"yaw": 108, "pitch": -18, "span": 0.504, "drop": 0.096, "shift": 0.018, "roll": 4},
+    "equip": {"yaw": 190, "pitch": 24, "span": 0.442, "drop": 0.055, "shift": -0.023, "roll": 11},
+    "skill2": {"yaw": 157, "pitch": -9, "span": 0.461, "drop": 0.11, "shift": -0.028, "roll": -6}
+  },
+  "Remielle": {
+    "skill1": {"yaw": 257, "pitch": -19, "span": 0.425, "drop": 0.085, "shift": -0.061, "roll": -14},
+    "equip": {"yaw": 143, "pitch": 23, "span": 0.348, "drop": 0.047, "shift": 0.009, "roll": 15},
+    "skill2": {"yaw": 217, "pitch": 2, "span": 0.33, "drop": 0.034, "shift": 0.02, "roll": 10}
+  },
+  "Rina": {
+    "model": "primary",
+    "detail": {"yaw": 7, "pitch": 0, "span": 0.754, "drop": 0.142},
+    "skill1": {"yaw": 258, "pitch": -18, "span": 0.444, "drop": 0.076, "shift": 0.005, "roll": -3},
+    "equip": {"yaw": 221, "pitch": 23, "span": 0.363, "drop": 0.046, "shift": 0.015, "roll": 12},
+    "skill2": {"yaw": 119, "pitch": 15, "span": 0.361, "drop": 0.045, "shift": 0.012, "roll": -8}
+  },
+  "Robin": {
+    "skill1": {"yaw": 320, "pitch": -11, "span": 0.55, "drop": 0.104, "shift": 0.025, "roll": -7},
+    "equip": {"yaw": 128, "pitch": 12, "span": 0.435, "drop": 0.072, "shift": -0.015, "roll": 7}
+  },
+  "SPBilly": {
+    "skill1": {"yaw": 242, "pitch": -22, "span": 0.492, "drop": 0.094, "shift": 0.038},
+    "equip": {"yaw": 109, "pitch": 12, "span": 0.366, "drop": 0.063}
+  },
+  "Seed": {
+    "detail": {"yaw": 7, "pitch": 0, "span": 0.756, "drop": 0.144},
+    "skill1": {"yaw": 261, "pitch": 9, "span": 0.368, "drop": 0.036, "shift": -0.02, "roll": 5},
+    "equip": {"yaw": 153, "pitch": -34, "span": 0.334, "drop": 0.034, "shift": 0.01, "roll": 6}
+  },
+  "Seth": {
+    "skill1": {"yaw": 142, "pitch": -18, "span": 0.452, "drop": 0.092, "shift": 0.04, "roll": 8},
+    "equip": {"yaw": 251, "pitch": 24, "span": 0.373, "drop": 0.058, "shift": 0.036, "roll": 4}
+  },
+  "Severian": {
+    "skill1": {"yaw": 165, "pitch": -10, "span": 0.55, "drop": 0.105},
+    "equip": {"yaw": 139, "pitch": 18, "span": 0.44, "drop": 0.084}
+  },
+  "Sigrid": {
+    "detail": {"yaw": 0, "pitch": 0, "span": 0.76, "drop": 0.16},
+    "skill1": {"yaw": 98, "pitch": -15, "span": 0.461, "drop": 0.103, "shift": 0.036},
+    "equip": {"yaw": 259, "pitch": 12, "span": 0.36, "drop": 0.046, "shift": 0.018, "roll": 4}
+  },
+  "SilverAnby": {
+    "skill1": {"yaw": 232, "pitch": -12, "span": 0.449, "drop": 0.073, "shift": -0.004, "roll": -14},
+    "equip": {"yaw": 100, "pitch": -26, "span": 0.427, "drop": 0.081, "shift": 0.028}
+  },
+  "Summer": {
+    "skill1": {"yaw": 244, "pitch": -19, "span": 0.434, "drop": 0.062, "shift": -0.006, "roll": 5},
+    "equip": {"yaw": 125, "pitch": 26, "span": 0.352, "drop": 0.035, "shift": 0.02, "roll": -18}
+  },
+  "Sunbringer": {
+    "model": "primary",
+    "select": {"yaw": 0, "pitch": 0, "span": 1.02, "drop": 0.235},
+    "detail": {"yaw": 19, "pitch": 1, "span": 0.76, "drop": 0.146},
+    "skill1": {"yaw": 237, "pitch": -10, "span": 0.596, "drop": 0.055, "shift": 0.014, "roll": 0, "fov": 30, "seconds": 1.14},
+    "equip": {"yaw": 70, "pitch": 12, "span": 0.454, "drop": 0.069, "shift": -0.013, "roll": 2, "fov": 30, "seconds": 1},
+    "skill2": {"yaw": 235, "pitch": -20, "span": 0.263, "drop": -0.026, "shift": 0.006, "roll": 21, "fov": 31, "seconds": 1.12},
+    "variants": {"moonlit": {"skill2": {"span": 0.278, "shift": 0.002}}}
+  },
+  "Trigger": {
+    "skill1": {"yaw": 218, "pitch": -41, "span": 0.435, "drop": 0.078, "shift": 0.023, "roll": -7},
+    "equip": {"yaw": 320, "pitch": 14, "span": 0.413, "drop": 0.069, "roll": 3}
+  },
+  "Tsubaki": {
+    "select": {"yaw": 0, "pitch": 0, "span": 1.31, "drop": 0.38},
+    "detail": {"yaw": 4, "pitch": 0, "span": 1.03, "drop": 0.198},
+    "skill1": {"yaw": 130, "pitch": -17, "span": 0.632, "drop": 0.102, "shift": 0.005},
+    "equip": {"yaw": 279, "pitch": 28, "span": 0.598, "drop": 0.156, "shift": -0.003}
+  },
+  "Unagi": {
+    "detail": {"yaw": 11, "pitch": 0, "span": 0.747, "drop": 0.142},
+    "skill1": {"yaw": 86, "pitch": -21, "span": 0.481, "drop": 0.084, "shift": 0.029, "roll": 4},
+    "equip": {"yaw": 224, "pitch": -8, "span": 0.419, "drop": 0.068, "shift": 0.005, "roll": -1},
+    "skill2": {"yaw": 105, "pitch": -17, "span": 0.384, "drop": 0.051, "shift": 0.042, "roll": 7}
+  },
+  "Velina": {
+    "skill1": {"yaw": 233, "pitch": -18, "span": 0.51, "drop": 0.11, "shift": 0.006, "roll": -13},
+    "equip": {"yaw": 108, "pitch": 24, "span": 0.351, "drop": 0.042, "shift": 0.008, "roll": 9}
+  },
+  "Vivian": {
+    "skill1": {"yaw": 135, "pitch": -12, "span": 0.506, "drop": 0.09, "shift": -0.046, "roll": -1},
+    "equip": {"yaw": 169, "pitch": 12, "span": 0.363, "drop": 0.06, "shift": 0.03, "roll": 5}
+  },
+  "XiaoZhao": {
+    "select": {"yaw": 0, "pitch": 0, "span": 1.31, "drop": 0.38},
+    "detail": {"yaw": 9, "pitch": 2, "span": 1.14, "drop": 0.136},
+    "skill1": {"yaw": 269, "pitch": -22, "span": 0.721, "drop": 0.127, "shift": -0.014, "roll": 1},
+    "equip": {"yaw": 106, "pitch": 36, "span": 0.567, "drop": 0.073, "shift": 0.026, "roll": 11}
+  },
+  "Yanagi": {
+    "detail": {"yaw": 16, "pitch": 0, "span": 0.721, "drop": 0.161},
+    "skill1": {"yaw": 135, "pitch": 22, "span": 0.359, "drop": 0.044, "shift": 0.009, "roll": 17},
+    "equip": {"yaw": 58, "pitch": -11, "span": 0.411, "drop": 0.08, "shift": -0.009, "roll": 1},
+    "skill2": {"yaw": 216, "pitch": -22, "span": 0.467, "drop": 0.09, "shift": 0.014, "roll": -4}
+  },
+  "YiXuan": {
+    "model": "primary",
+    "detail": {"yaw": 6, "pitch": 0, "span": 0.72, "drop": 0.144},
+    "skill1": {"yaw": 245, "pitch": 24, "span": 0.438, "drop": 0.092, "shift": -0.025, "roll": -13},
+    "equip": {"yaw": 82, "pitch": -10, "span": 0.348, "drop": 0.053, "shift": 0.007, "roll": -9},
+    "skill2": {"yaw": 263, "pitch": -5, "span": 0.394, "drop": 0.064, "shift": 0.008, "roll": -14}
+  },
+  "Yidhari": {
+    "skill1": {"yaw": 140, "pitch": -8, "span": 0.44, "drop": 0.071, "shift": 0.009, "roll": 5},
+    "equip": {"yaw": 259, "pitch": -32, "span": 0.401, "drop": 0.072, "shift": -0.009, "roll": 8}
+  },
+  "Yuzuha": {
+    "skill1": {"yaw": 104, "pitch": -16, "span": 0.413, "drop": 0.084, "shift": -0.016, "roll": 8},
+    "equip": {"yaw": 258, "pitch": 21, "span": 0.376, "drop": 0.062, "shift": 0.008, "roll": 7}
+  },
+  "Zhenzhen": {
+    "select": {"yaw": 0, "pitch": 0, "span": 1.31, "drop": 0.38},
+    "detail": {"yaw": 7, "pitch": 0, "span": 0.931, "drop": 0.174},
+    "skill1": {"yaw": 94, "pitch": -23, "span": 0.553, "drop": 0.101, "shift": 0.017, "roll": -13},
+    "equip": {"yaw": 238, "pitch": 16, "span": 0.458, "drop": 0.078, "shift": -0.012, "roll": -22},
+    "skill2": {"yaw": 109, "pitch": -12, "span": 0.412, "drop": 0.071, "shift": 0.012, "roll": 5}
+  },
+  "ZhuYuan": {
+    "skill1": {"yaw": 111, "pitch": -13, "span": 0.469, "drop": 0.084, "shift": 0.022, "roll": -5},
+    "equip": {"yaw": 239, "pitch": 18, "span": 0.434, "drop": 0.075, "shift": 0.01, "roll": -6},
+    "skill2": {"yaw": 168, "pitch": 7, "span": 0.361, "drop": 0.047, "shift": -0.009, "roll": 21}
+  }
+}

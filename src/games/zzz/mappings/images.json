@@ -1,0 +1,4 @@
+{
+  "_comment": "《绝区零》图像独立名称映射表（images；含代理人/主角数字 ID 的立绘/影画/头像会自动联动 agents.json 与 protagonists.json）。可在 data/mappings/zzz/images.json 中热更新追加。",
+  "items": {}
+}

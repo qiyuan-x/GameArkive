@@ -1,0 +1,18 @@
+{
+  "_comment": "《绝区零》主角独立名称映射表（protagonists）。可在 data/mappings/zzz/protagonists.json 中热更新覆盖。",
+  "items": {
+    "Belle": { "short": "铃", "en": "Belle", "full": "铃", "id": "2021", "icon": "33" },
+    "Wise": { "short": "哲", "en": "Wise", "full": "哲", "id": "2011", "icon": "34" }
+  },
+  "skins": {
+    "belle:swimwear": "夏日晴空",
+    "wise:swimwear": "浪影闲庭",
+    "belle:suibianguan": "曦色玲珑",
+    "wise:suibianguan": "鹤喉青霄",
+    "belle:stars": "极星澄明",
+    "wise:skies": "苍穹执誓"
+  },
+  "idle_bases": {
+    "belle:stars:maincity_idle_loop": "maincity_idle"
+  }
+}

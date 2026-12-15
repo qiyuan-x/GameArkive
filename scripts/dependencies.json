@@ -1,0 +1,12 @@
+{
+  "reader": {
+    "url": "https://github.com/LegionInstaller/AnimeStudioUltimate/releases/download/v1.8.1/AnimeStudioUltimate-1.8.1-net9.zip",
+    "algorithm": "SHA256",
+    "hash": "55cfebf861a20f6a508588910671aebb146364022ac5e281876ed85ee7ffd364"
+  },
+  "runtime": {
+    "url": "https://builds.dotnet.microsoft.com/dotnet/Runtime/10.0.16/dotnet-runtime-10.0.16-win-x64.zip",
+    "algorithm": "SHA512",
+    "hash": "49d59abed15d08c1369a9b8b4441dc472ef95a915d38c0c1090d0b2d6b5fa9e430cf4e6a410629afeab54dac4b3b0d102ebcdc07ae3930f5954dcf8fe0c30858"
+  }
+}

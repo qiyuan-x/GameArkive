@@ -1,0 +1,31 @@
+{
+  "_comment": "仅标记从 NPC 目录分离的场景物件。可按代号另设 cn 字段。",
+  "items": {
+    "Newspaper": { "source": "npcs" },
+    "HDDCar": { "source": "npcs" },
+    "MainMecha": { "source": "npcs" },
+    "Object": { "source": "npcs" },
+    "Photo": { "source": "npcs" },
+    "Profile": { "source": "npcs" },
+    "Ribbon": { "source": "npcs" },
+    "SoundOnly": { "source": "npcs" },
+    "TargetPoint": { "source": "npcs" },
+    "Trash": { "source": "npcs" },
+    "Vehicle": { "source": "npcs" },
+    "Weather": { "source": "npcs" },
+    "Dice": { "source": "npcs" },
+    "Key": { "source": "npcs" },
+    "KeyCar": { "source": "npcs" },
+    "LevelUp": { "source": "npcs" },
+    "CentralComputingHub": { "source": "npcs" },
+    "Destroy": { "source": "npcs" },
+    "ShotBillboard": { "source": "npcs" },
+    "SurfBillboard": { "source": "npcs" },
+    "Tumbleweed": { "source": "npcs" },
+    "QuestShowAreatPoint": { "source": "npcs" },
+    "SuccessiveLevelGuider": { "source": "npcs" },
+    "TreasureBox01": { "source": "npcs" },
+    "TreasureBox02": { "source": "npcs" },
+    "TreasureBox03": { "source": "npcs" }
+  }
+}
