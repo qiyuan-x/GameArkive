@@ -30,9 +30,7 @@
 !/scripts/build_portable.py
 !/scripts/clean.ps1
 !/scripts/dependencies.json
-!/tools/
-/tools/*
-!/tools/generate_app_icon.py
+!/scripts/generate_app_icon.py
 
 # 本地测试和个人文档不公开。保留构建所需的资料和 README 截图目录。
 /tests/
@@ -67,7 +65,7 @@ node_modules/
 *.patch
 *.db
 *.sqlite*
-# 由 tools/generate_app_icon.py 从源码生成
+# 由 scripts/generate_app_icon.py 从源码生成
 /src/gui/assets/app.ico
 /src/gui/web/assets/favicon.ico
 .pytest_cache/

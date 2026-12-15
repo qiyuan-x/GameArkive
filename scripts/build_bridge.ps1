@@ -49,7 +49,7 @@ if ($PackageStage) {
 # Git 只保留图标生成源码。首次构建时补齐桌面和网页图标。
 if (-not (Test-Path -LiteralPath (Join-Path $root 'src\gui\assets\app.ico')) -or
     -not (Test-Path -LiteralPath (Join-Path $root 'src\gui\web\assets\favicon.ico'))) {
-    python -B (Join-Path $root 'tools\generate_app_icon.py')
+    python -B (Join-Path $PSScriptRoot 'generate_app_icon.py')
     if ($LASTEXITCODE -ne 0) { throw '生成图标失败。' }
 }
 

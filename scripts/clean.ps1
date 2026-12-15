@@ -50,7 +50,7 @@ Remove-IfExists (Join-Path $root 'build')
 
 # 只处理源码和测试目录，不遍历用户导出文件。
 Remove-IfExists (Join-Path $root '__pycache__')
-foreach ($dir in 'src', 'scripts', 'tools', 'tests') {
+foreach ($dir in 'src', 'scripts', 'tests') {
     $targetDir = Join-Path $root $dir
     if (Test-Path -LiteralPath $targetDir) {
         Get-ChildItem -LiteralPath $targetDir -Directory -Recurse -Filter '__pycache__' | ForEach-Object {
