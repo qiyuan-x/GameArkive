@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import os
 import re
-import stat
 from pathlib import Path
 
-from core.bridge_client import is_reparse
+from core.fs_utils import is_reparse, walk_package_files
 from core.contracts import AssetEntity, GameDetectResult, LibrarySnapshot, SectionSpec, safe_name
-from games.base import GameAdapter
+from games.base import GameAdapter, describe_actions
 from games.mapping_store import mapping_fingerprint
 from games.media import index_images, keep_image, media_item
 from . import catalog as rules
@@ -248,6 +246,11 @@ class HsrAdapter(GameAdapter):
     id = "hsr"
     name = "崩坏：星穹铁道"
     bridge_game_type = "SR"
+    scan_scope_deps = {"enemies": ("characters",), "images": ("lightcones",)}
+    preview_material_properties = ("_ShadowColor", "_EyeShadowColor")
+    preview_non_diffuse_patterns = (
+        r"ValuesLUT|FaceMap|Face_?Expression|ExpressionMap|LightMap|Matcap|Stockings?|Ramp|_ILM",
+    )
     executable_names = ("StarRail.exe",)
     default_shader = "toon"
     catalog_salt = "v2"
@@ -286,39 +289,15 @@ class HsrAdapter(GameAdapter):
             version=_game_version(root),
         )
 
-    def _walk_packages(self, base: Path, file_stats: dict | None) -> list[Path]:
-        found: list[Path] = []
-        if not base.is_dir() or is_reparse(base):
-            return found
-        for dirpath, dirnames, filenames in os.walk(base):
-            cur = Path(dirpath)
-            dirnames[:] = [d for d in dirnames if not is_reparse(cur / d)]
-            for fname in filenames:
-                if Path(fname).suffix.lower() not in HSR_BUNDLE_EXTS:
-                    continue
-                fp = cur / fname
-                try:
-                    info = fp.stat(follow_symlinks=False)
-                    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or stat.S_ISLNK(info.st_mode):
-                        continue
-                    if not stat.S_ISREG(info.st_mode) or info.st_size < 1024:
-                        continue
-                    found.append(fp)
-                    if file_stats is not None:
-                        file_stats[fp] = [info.st_size, info.st_mtime_ns]
-                except OSError:
-                    continue
-        return found
-
     def discover_packages(self, root: Path, file_stats: dict | None = None) -> list[Path]:
         data_dir = _hsr_data_dir(root)
         if data_dir is None:
             raise ValueError("未找到 StarRail_Data 目录，请选择《崩坏：星穹铁道》安装目录。")
         sources: list[Path] = []
         for sub in HSR_SUBDIRS:
-            sources.extend(self._walk_packages(data_dir / sub, file_stats))
+            sources.extend(walk_package_files(data_dir / sub, HSR_BUNDLE_EXTS, file_stats=file_stats))
         if not sources:
-            sources.extend(self._walk_packages(data_dir, file_stats))
+            sources.extend(walk_package_files(data_dir, HSR_BUNDLE_EXTS, file_stats=file_stats))
         return sorted(set(sources))
 
     def build_scan_spec(self, scopes: list[str], game_type: str | None = None) -> dict:
@@ -556,6 +535,7 @@ class HsrAdapter(GameAdapter):
                         if base_ent:
                             base_clip_ref = {
                                 "source": base_ent["source"],
+                                "cab": base_ent.get("cab", ""),
                                 "path_id": base_ent["path_id"],
                                 "offset": int(base_ent.get("offset", -1)),
                             }
@@ -647,4 +627,7 @@ class HsrAdapter(GameAdapter):
         for key, entry in sorted(relics_seen.items()):
             sections["relics"].append(media_item(entry, *relic_info(key), subtitle=relic_set(key)))
         index_images(sections, images_seen, self.section_spec("images"), image_info)
+        for entity in entities.values():
+            entity.default_model_id = entity.default_model().get("id", "")
+            describe_actions(entity, adventure_prefix="_adv_ani_")
         return LibrarySnapshot(entities=entities, sections=sections)

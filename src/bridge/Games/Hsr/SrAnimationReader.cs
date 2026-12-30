@@ -17,53 +17,28 @@ internal static class SrAnimationReader
         "buildType",
         BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
 
-    public static AnimationClip? TryReadMissingClip(AssetsManager mgr, string clipPath, long clipId)
+    public static AnimationClip? TryReadMissingClip(AssetsManager mgr, string clipPath, long clipId, string? cab)
     {
-        var candidates = new List<(SerializedFile sf, ObjectInfo oi)>();
-        foreach (var sf in mgr.assetsFileList)
+        foreach (var sf in mgr.assetsFileList.Where(f => CabMapLookup.Matches(f, clipPath, cab)))
         {
-            foreach (var oi in sf.m_Objects)
-            {
-                if (oi.m_PathID == clipId && (ClassIDType)oi.classID == ClassIDType.AnimationClip)
-                    candidates.Add((sf, oi));
-            }
+            var info = sf.m_Objects.FirstOrDefault(o => o.m_PathID == clipId &&
+                (ClassIDType)o.classID == ClassIDType.AnimationClip);
+            if (info != null) return TryParseSr47Clip(sf, info, mgr.Game);
         }
-        if (candidates.Count == 0) return null;
-
-        var picked = candidates.FirstOrDefault(c =>
-            string.Equals(c.sf.originalPath, clipPath, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(c.sf.fullName, clipPath, StringComparison.OrdinalIgnoreCase));
-        var (targetSf, targetOi) = picked.sf != null ? picked : candidates[0];
-
-        var parsed = TryParseSr47Clip(targetSf, targetOi, mgr.Game);
-        if (parsed != null)
-            EnsureAlignedSrAcl(parsed);
-        return parsed;
+        return null;
     }
 
     /// <summary>
     /// 确保 MHYACLClip.m_ClipData 位于 GC Pinned Object Heap (POH) 且首元素地址 16 字节对齐，
     /// 满足 acl::compressed_tracks 的 16B SIMD 对齐校验且不会在 ModelConverter 调用前被 GC 搬移。
     /// </summary>
-    public static void EnsureAlignedSrAcl(AnimationClip clip)
+    public static bool EnsureAlignedSrAcl(AnimationClip clip)
     {
-        if (clip.m_MuscleClip?.m_Clip?.m_ACLClip is not MHYACLClip mhy)
-            return;
-        var src = mhy.m_ClipData;
-        if (src == null || src.Length == 0)
-            return;
-        mhy.m_ClipData = CopyTo16ByteAlignedPinnedArray(src);
-    }
+        if (clip.m_MuscleClip?.m_Clip?.m_ACLClip is not MHYACLClip mhy ||
+            mhy.m_ClipData is not { Length: > 0 } src) return true;
 
-    private static byte[] CopyTo16ByteAlignedPinnedArray(byte[] src)
-    {
-        // x64 下 byte[n] 对象总大小 = 24B(头) + AlignUp(n, 8)。
-        // 若首次 POH 分配落于 8 mod 16，保留原数组引用并用同体量但总大小 ≡ 8 (mod 16) 的数组推进同段 POH 指针，2 次内必然命中 16 字节对齐。
-        var held = new List<byte[]>(8);
-        int paddedLen = (src.Length + 7) & ~7;
-        int flipperLen = (paddedLen & 15) == 0 ? src.Length : src.Length + 8;
-
-        for (int attempt = 0; attempt < 16; attempt++)
+        // 只在对齐验证通过后替换数据。用一个小 POH 对象调整下一次分配的位置。
+        for (int attempt = 0; attempt < 8; attempt++)
         {
             var arr = GC.AllocateArray<byte>(src.Length, pinned: true);
             var handle = GCHandle.Alloc(arr, GCHandleType.Pinned);
@@ -79,22 +54,59 @@ internal static class SrAnimationReader
             if ((addr & 15) == 0)
             {
                 Buffer.BlockCopy(src, 0, arr, 0, src.Length);
-                return arr;
+                mhy.m_ClipData = arr;
+                return true;
             }
-            held.Add(arr);
-            // 若 arr 自身大小 ≡ 0 (mod 16)，额外分配一个同量级 flipper（大小 ≡ 8 mod 16）翻转 8 字节相位
-            if (flipperLen != src.Length)
-                held.Add(GC.AllocateArray<byte>(flipperLen, pinned: true));
+            if (((src.Length + 7) & 8) != 0) GC.KeepAlive(GC.AllocateArray<byte>(16, pinned: true));
         }
-        return src;
+        return false;
+    }
+
+    // 保持绝对位置和原始对齐，限制第三方曲线/绑定构造器不能读到下一个对象。
+    private sealed class ObjectSlice(Stream source, long start, long end) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => end;
+        public override long Position
+        {
+            get => source.Position;
+            set => source.Position = value >= start && value <= end ? value : throw new EndOfStreamException();
+        }
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            Position = checked((origin == SeekOrigin.Begin ? 0 : origin == SeekOrigin.Current ? Position : end) + offset);
+            return Position;
+        }
+        public override int Read(Span<byte> buffer)
+        {
+            if (Position < start || buffer.Length > end - Position) throw new EndOfStreamException();
+            return source.Read(buffer);
+        }
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     internal static AnimationClip? TryParseSr47Clip(SerializedFile sf, ObjectInfo oi, Game game)
     {
-        var r = new ObjectReader(sf.reader, sf, oi, game);
         try
         {
+            if (oi.byteStart < 0 || oi.byteSize < 16 || oi.byteSize > int.MaxValue ||
+                oi.byteStart > sf.reader.Length - oi.byteSize) return null;
+            var slice = new ObjectSlice(sf.reader.BaseStream, oi.byteStart, oi.byteStart + oi.byteSize);
+            var bounded = new EndianBinaryReader(slice, sf.reader.Endian, true);
+            var r = new ObjectReader(bounded, sf, oi, game);
             r.Reset();
+            int Count(int stride = 4, int limit = 200000)
+            {
+                int n = r.ReadInt32();
+                if (n < 0 || n > limit || n > r.BytesLeft() / stride)
+                    throw new InvalidDataException("动画数组越过对象边界。");
+                return n;
+            }
             var ac = (AnimationClip)RuntimeHelpers.GetUninitializedObject(typeof(AnimationClip));
             ac.assetsFile = sf;
             ac.reader = r;
@@ -106,38 +118,39 @@ internal static class SrAnimationReader
             ac.serializedType = oi.serializedType;
             ac.byteSize = oi.byteSize;
 
-            ac.m_Name = r.ReadAlignedString();
+            ac.m_Name = System.Text.Encoding.UTF8.GetString(r.ReadBytes(Count(1, 4096)));
+            r.AlignStream();
             ac.m_Legacy = r.ReadBoolean();
             ac.m_Compressed = r.ReadBoolean();
             ac.m_UseHighQualityCurve = r.ReadBoolean();
             r.AlignStream();
 
-            int nRot = r.ReadInt32();
-            ac.m_RotationCurves = new List<QuaternionCurve>(Math.Max(0, nRot));
+            int nRot = Count();
+            ac.m_RotationCurves = new List<QuaternionCurve>(nRot);
             for (int i = 0; i < nRot; i++) ac.m_RotationCurves.Add(new QuaternionCurve(r));
 
-            int nCompRot = r.ReadInt32();
-            ac.m_CompressedRotationCurves = new List<CompressedAnimationCurve>(Math.Max(0, nCompRot));
+            int nCompRot = Count();
+            ac.m_CompressedRotationCurves = new List<CompressedAnimationCurve>(nCompRot);
             for (int i = 0; i < nCompRot; i++) ac.m_CompressedRotationCurves.Add(new CompressedAnimationCurve(r));
 
-            int nEuler = r.ReadInt32();
-            ac.m_EulerCurves = new List<Vector3Curve>(Math.Max(0, nEuler));
+            int nEuler = Count();
+            ac.m_EulerCurves = new List<Vector3Curve>(nEuler);
             for (int i = 0; i < nEuler; i++) ac.m_EulerCurves.Add(new Vector3Curve(r));
 
-            int nPos = r.ReadInt32();
-            ac.m_PositionCurves = new List<Vector3Curve>(Math.Max(0, nPos));
+            int nPos = Count();
+            ac.m_PositionCurves = new List<Vector3Curve>(nPos);
             for (int i = 0; i < nPos; i++) ac.m_PositionCurves.Add(new Vector3Curve(r));
 
-            int nScale = r.ReadInt32();
-            ac.m_ScaleCurves = new List<Vector3Curve>(Math.Max(0, nScale));
+            int nScale = Count();
+            ac.m_ScaleCurves = new List<Vector3Curve>(nScale);
             for (int i = 0; i < nScale; i++) ac.m_ScaleCurves.Add(new Vector3Curve(r));
 
-            int nFloat = r.ReadInt32();
-            ac.m_FloatCurves = new List<FloatCurve>(Math.Max(0, nFloat));
+            int nFloat = Count();
+            ac.m_FloatCurves = new List<FloatCurve>(nFloat);
             for (int i = 0; i < nFloat; i++) ac.m_FloatCurves.Add(new FloatCurve(r));
 
-            int nPPtr = r.ReadInt32();
-            ac.m_PPtrCurves = new List<PPtrCurve>(Math.Max(0, nPPtr));
+            int nPPtr = Count();
+            ac.m_PPtrCurves = new List<PPtrCurve>(nPPtr);
             for (int i = 0; i < nPPtr; i++) ac.m_PPtrCurves.Add(new PPtrCurve(r));
 
             ac.m_SampleRate = r.ReadSingle();
@@ -166,20 +179,17 @@ internal static class SrAnimationReader
             };
 
             // HSR v4.7 关键变更：m_IndexArray 元素类型为 Int16（而非 Int32）
-            int idxLen = r.ReadInt32();
-            if (idxLen < 0 || idxLen > 100000) return null;
+            int idxLen = Count(2);
             var idxArr = new int[idxLen];
             for (int i = 0; i < idxLen; i++) idxArr[i] = r.ReadInt16();
             r.AlignStream();
             cmc.m_IndexArray = idxArr;
 
-            int deltaCount = r.ReadInt32();
-            if (deltaCount < 0 || deltaCount > 200000) return null;
+            int deltaCount = Count(8);
             cmc.m_ValueArrayDelta = new List<ValueDelta>(deltaCount);
             for (int i = 0; i < deltaCount; i++) cmc.m_ValueArrayDelta.Add(new ValueDelta(r));
 
-            int refLen = r.ReadInt32();
-            if (refLen < 0 || refLen > 200000) return null;
+            int refLen = Count(4);
             cmc.m_ValueArrayReferencePose = r.ReadSingleArray(refLen);
 
             cmc.m_Mirror = r.ReadBoolean();
@@ -197,13 +207,15 @@ internal static class SrAnimationReader
             ac.m_MuscleClip = cmc;
 
             // SR 组专属扩展字段：UInt8[] + GenericBinding[] + (float, float)
-            _ = r.ReadUInt8Array();
-            int extraGbCount = r.ReadInt32();
-            if (extraGbCount < 0 || extraGbCount > 200000) return null;
+            int extraBytes = Count(1, int.MaxValue);
+            r.Position += extraBytes;
+            int extraGbCount = Count(12);
             for (int i = 0; i < extraGbCount; i++) _ = new GenericBinding(r);
             _ = r.ReadSingle();
             _ = r.ReadSingle();
 
+            _ = Count(12);
+            r.Position -= 4;
             ac.m_ClipBindingConstant = new AnimationClipBindingConstant(r);
 
             // m_HasGenericRootTransform + m_HasMotionFloatCurves + align
@@ -211,8 +223,7 @@ internal static class SrAnimationReader
             _ = r.ReadBoolean();
             r.AlignStream();
 
-            int evCount = r.ReadInt32();
-            if (evCount < 0 || evCount > 100000) return null;
+            int evCount = Count(4);
             ac.m_Events = new List<AnimationEvent>(evCount);
             for (int i = 0; i < evCount; i++) ac.m_Events.Add(new AnimationEvent(r));
 

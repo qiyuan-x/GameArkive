@@ -113,8 +113,7 @@ internal static class Scanner
                                     string? scopeTag = MatchScope(spec.GameObjectRules, "GameObject", name);
                                     if (scopeTag == null) continue;
                                     meshes ??= new ModelMeshIndex(sf, game, spec.AuxMesh);
-                                    var (direct, keys) = meshes.Inspect(info);
-                                    if (!direct && keys == null) continue;
+                                    var (meshStatus, keys) = meshes.Inspect(info);
 
                                     localEntries.Add(new ScannedEntry(
                                         Name: name,
@@ -125,7 +124,7 @@ internal static class Scanner
                                         Cab: sf.fileName,
                                         Offset: sf.offset,
                                         Comps: comps,
-                                        NeedsMesh: !direct,
+                                        MeshStatus: meshStatus,
                                         MeshKeys: keys));
                                 }
                                 else if (cid == ClassIDType.AnimationClip && spec.WantAnimationClips)
@@ -175,7 +174,7 @@ internal static class Scanner
                                     string? scopeTag = MatchScope(spec.ImageRules, typeName, name);
                                     if (scopeTag == null) continue;
                                     var (width, height) = cid == ClassIDType.Texture2D
-                                        ? ReadTextureSize(sf, info, game) : (0, 0);
+                                        ? ReadTextureSize(sf, info, game) : ReadSpriteSize(sf, info, game);
 
                                     localEntries.Add(new ScannedEntry(
                                         Name: name,
@@ -230,6 +229,7 @@ internal static class Scanner
         {
             writer.WriteStartObject();
             writer.WriteString("GameType", spec.GameType);
+            writer.WriteNumber("ScanSchema", 2);
             writer.WriteNumber("MeshSchema", 1);
             writer.WriteStartArray("FailedSources");
             foreach (var failed in failures.Keys.Order(StringComparer.OrdinalIgnoreCase))
@@ -247,7 +247,8 @@ internal static class Scanner
                 writer.WriteString("Cab", e.Cab);
                 writer.WriteNumber("Offset", e.Offset);
                 writer.WriteNumber("Comps", e.Comps);
-                if (e.NeedsMesh) writer.WriteBoolean("NeedsMesh", true);
+                if (e.MeshStatus != null) writer.WriteString("MeshStatus", e.MeshStatus);
+                if (e.MeshStatus == "separate") writer.WriteBoolean("NeedsMesh", true);
                 if (e.MeshKeys is { Length: > 0 })
                 {
                     writer.WriteStartArray("MeshKeys");
@@ -396,6 +397,25 @@ internal static class Scanner
             return Encoding.UTF8.GetString(reader.ReadBytes(len));
         }
         catch { return ""; }
+    }
+
+    private static (int, int) ReadSpriteSize(SerializedFile sf, ObjectInfo info, Game game)
+    {
+        // Sprite 的逻辑矩形紧随 NamedObject 名称，图集裁剪矩形可能更小。
+        try
+        {
+            var r = new ObjectReader(sf.reader, sf, info, game);
+            r.Reset();
+            _ = r.ReadAlignedString();
+            if (r.BytesLeft() < 16) return (0, 0);
+            r.Position += 8;
+            var width = r.ReadSingle();
+            var height = r.ReadSingle();
+            if (width is > 0 and <= 65536 && height is > 0 and <= 65536)
+                return ((int)MathF.Ceiling(width), (int)MathF.Ceiling(height));
+        }
+        catch (IOException) { }
+        return (0, 0);
     }
 
     // 同名资源可能同时有图标、预览和大图。只读取纹理元数据，不解码像素。

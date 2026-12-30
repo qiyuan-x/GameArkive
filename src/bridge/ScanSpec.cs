@@ -199,7 +199,7 @@ internal readonly record struct ScannedEntry(
     int Tracks = -1,
     int CoreBones = -1,
     int Frames = -1,
-    bool NeedsMesh = false,
+    string? MeshStatus = null,
     string[]? MeshKeys = null);
 
 internal readonly record struct AuxCabEntry(

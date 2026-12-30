@@ -6,7 +6,12 @@ TEXTURE_SLOTS = (
     "_LightTex", "_OtherDataTex", "_OtherDataTex2", "_FaceMap",
     *("_MatCapTex" + suffix for suffix in SUFFIXES),
 )
+DIFFUSE_SLOTS = ("_MainTex", "_BaseMap", "_AlbedoMap")
+NON_DIFFUSE_PATTERNS = (
+    r"LightTex|OtherDataTex|FaceMap|LightMap|Matcap|Ramp|ValuesLUT|ExpressionMap|Stockings?|_ILM",
+)
 MATERIAL_PROPERTIES = (
+    "_EyeShadowColor", "_SpecIntensity",
     "_Color", "_SkinMatId", "_HairMatId", "_HairMatId2", "_BumpScale", "_Glossiness",
     "_NoseLineHoriDisp", "_NoseLineLkDnDisp", "_AlbedoSmoothness", "_OutlineWidth",
     "_MatCap", "_UseMatCapMask", "_Emission", "_EmissionIntensity",

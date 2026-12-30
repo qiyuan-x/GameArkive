@@ -27,7 +27,7 @@ def attach_default_tracks(clips: list[dict]) -> None:
         key = (clip["name"].casefold(), clip.get("duration"), clip.get("frames"))
         layer = layers.get(key)
         if layer:
-            clip["extra_clips"] = [{k: layer[k] for k in ("source", "path_id", "offset") if k in layer}]
+            clip["extra_clips"] = [{k: layer[k] for k in ("source", "cab", "path_id", "offset") if k in layer}]
 
 
 def companion_action(entity: AssetEntity, model: dict, entities: dict[str, AssetEntity],

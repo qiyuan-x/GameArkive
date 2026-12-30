@@ -6,9 +6,9 @@
  */
 
 import { $, api, btn, el, errorText, formatBytes, notice } from './api.js';
-import { catalogFor } from './games/catalogs.mjs';
+import { actionTitle, catalogFor } from './games/catalogs.mjs';
 import { LAYER_ORDER, state } from './state.js';
-import { thumbRefresher } from './thumb_queue.js';
+import { degradedPreview, thumbRefresher } from './thumb_queue.js';
 
 let viewer = null;
 const renderModes = new Map();
@@ -18,6 +18,7 @@ let phaseIdleId = '';
 let showcaseReturn = null;
 let texFillTimer = null;
 let texFillPending = false;
+let degradedModel = false;
 let captureAfterFill = null;
 let texFillRevision = 0;
 let mediaRevision = 0;
@@ -60,6 +61,11 @@ function scheduleTexFillPoll(entityId, modelId) {
       }
       if (res?.error) throw new Error(res.error);
       texFillPending = !res?.complete && Boolean(res?.pending);
+      if (!texFillPending && res?.status) {
+        const degraded = degradedPreview(res);
+        if (degraded && !degradedModel) reportExtraction(res);
+        degradedModel = degraded;
+      }
     } catch (err) {
       if (!current()) return;
       texFillPending = false;
@@ -116,31 +122,27 @@ function selectableCard(cls, onActivate) {
   return card;
 }
 
-const SLICE_ACTION_RE = /(?:_end|_start|_bs|_as|_bs_[lr]|_as_[lr]|_stop|_turn(?:left|right)|_turn_[lr]|_hit_[lh]_|_hitfly|_hitshake|_temp|_loop_end)(?:$|_)/i;
-const KEEP_COMMON_RE = /(?:^|_)(?:idle|standby|walk|run|sprint|dash|evade|burst|exspecial|ultimate|gacha|showcase|mainpage|ui_[a-z0-9_]+)(?:$|_)/i;
-
-function isCommonAction(a) {
-  const n = a?.name || '';
-  if (KEEP_COMMON_RE.test(n) && !/(?:_end|_start|_bs|_as|_stop|_turn)(?:$|_)/i.test(n)) return true;
-  return !SLICE_ACTION_RE.test(n);
+function roleOf(action) {
+  return action.action_role || (action.is_showcase ? 'showcase_transition' : 'common');
 }
 
-function shortActionName(action, allList = actionsForCurrentModel()) {
-  const raw = String(action?.name || '');
-  if (!raw) return '';
-  const m = /_ani_(.+)$/i.exec(raw);
-  if (!m || !m[1]) return raw;
-  let base = m[1];
-  const dupCount = allList.filter(item => {
-    const r = String(item?.name || '');
-    const im = /_ani_(.+)$/i.exec(r);
-    return (im?.[1] || r).toLowerCase() === base.toLowerCase();
-  }).length;
-  if (dupCount > 1) {
-    if (/_adv_ani_/i.test(raw) && !/^adv_/i.test(base)) base = `Adv_${base}`;
-    else if (action?.variant) base = `${action.variant}_${base}`;
+function isCommonAction(action) {
+  return ['common', 'showcase_loop'].includes(roleOf(action));
+}
+
+function reportExtraction({ status = {}, diagnostics = {} }, motionOnly = false) {
+  const notes = [];
+  if (diagnostics.stale_index_sources?.length) notes.push('部分资源包已失效，请更新扫描');
+  if (diagnostics.dependency_truncated) notes.push('依赖探测未完成');
+  if (diagnostics.alignment_warning) notes.push('动画数据未对齐');
+  if (status.binding === 'missing_base_clip') notes.push('基础动作缺失');
+  if (status.binding === 'no_tracks') notes.push('动作没有可用轨道');
+  if (!motionOnly) {
+    if (status.material === 'none') notes.push('模型没有材质');
+    else if (['partial', 'unresolved'].includes(status.material)) notes.push('材质引用不完整');
+    else if (['missing', 'partial'].includes(status.texture)) notes.push('部分贴图缺失');
   }
-  return base;
+  if (notes.length) notice(notes.join(' · '));
 }
 
 function formatActionDuration(sec) {
@@ -149,10 +151,10 @@ function formatActionDuration(sec) {
 }
 
 function actionsForCurrentModel() {
-  const all = (state.entity?.actions || []).filter(a => !a.is_showcase);
+  const all = (state.entity?.actions || []).filter(a => roleOf(a) !== 'showcase_transition');
   const model = state.model;
   if (!model) return all;
-  if (model.static_only || model.is_weapon) return [];
+  if (model.static_only ?? model.is_weapon) return [];
   const variant = model.variant_key || '';
   const base = model.motion_base || '';
   const shared = all.filter(a => (a.variant_key || '') === base);
@@ -216,7 +218,7 @@ function syncShowcaseControls() {
 }
 
 function pickIdleActionForModel(model) {
-  if (!model || model.static_only || model.is_weapon || !state.entity) return null;
+  if (!model || (model.static_only ?? model.is_weapon) || !state.entity) return null;
   const targetId = phaseIdleId || (model.idle_action_id ?? state.entity.idle_action_id);
   return state.entity.actions?.find(a => a.id === targetId) || null;
 }
@@ -615,7 +617,7 @@ export async function openEntity(entityId) {
     const detail = await api('entity_detail', entityId);
     if (version !== state.revision) return;
     state.entity = detail;
-    state.model = primaryModelsOf(detail)[0] || null;
+    state.model = modelById(detail.default_model_id, detail) || primaryModelsOf(detail)[0] || null;
 
     const secLabel = (state.sections || []).find(s => s.id === detail.section)?.label || detail.section;
     $('studio-crumb').textContent = `${state.config?.game_name || ''} / ${secLabel}`;
@@ -640,7 +642,8 @@ export async function openEntity(entityId) {
 
     // 默认优先加载该外观对应的原版 Idle 动作；若卡片尚无封面且未在后台刷新则静默保存左侧 3/4 封面
     const idleAction = pickIdleActionForModel(state.model);
-    const needAutoThumb = !findCardItem(detail.id)?.thumb_ready && !thumbRefresher.isRefreshing(detail.id);
+    const card = findCardItem(detail.id);
+    const needAutoThumb = !card?.thumb_ready && !card?.thumb_degraded && !thumbRefresher.isRefreshing(detail.id);
     await showPreview(idleAction, false, { autoCaptureThumb: needAutoThumb, forceReloadModel: true });
   } catch (err) {
     if (version !== state.revision) return;
@@ -872,8 +875,7 @@ async function toggleShowcaseMode() {
 function scopedActions() {
   const all = actionsForCurrentModel();
   if (state.actionScope === 'all') return all;
-  const filtered = all.filter(isCommonAction);
-  return filtered.length ? filtered : all;
+  return all.filter(isCommonAction);
 }
 
 function drawActionCategories() {
@@ -909,7 +911,7 @@ function drawActions() {
   const visible = actions.filter(a => {
     if (state.actionGroup !== '全部' && a.group !== state.actionGroup) return false;
     if (!query) return true;
-    const shortName = shortActionName(a, actions);
+    const shortName = actionTitle(a);
     return `${shortName} ${a.name} ${a.group}`.toLowerCase().includes(query);
   });
 
@@ -946,7 +948,7 @@ function drawActions() {
       setPopover(null);
     });
     tile.title = a.name;
-    const displayTitle = shortActionName(a, actions);
+    const displayTitle = actionTitle(a);
     const durTxt = formatActionDuration(a.duration);
     const phaseMatch = /_(P[12])_/i.exec(a.name || '');
     const tagTxt = isDefaultIdle ? '默认待机' : (phaseMatch ? `${a.group} · ${phaseMatch[1].toUpperCase()}` : a.group);
@@ -1129,13 +1131,13 @@ function drawTextures() {
 }
 
 function drawTransport(status) {
-  const hasActions = (state.entity?.actions?.length || 0) > 0 && !state.model?.is_weapon && !state.model?.static_only;
+  const hasActions = (state.entity?.actions?.length || 0) > 0 && !(state.model?.static_only ?? state.model?.is_weapon);
   const activeMotion = !state.changing && state.shownActionId && state.shownActionId === state.action?.id && viewer?.mode === 'motion';
   const current = activeMotion ? (status || viewer) : null;
 
   $('dock-anim').hidden = !hasActions;
   const original = state.action?.name || '';
-  const shortLabel = state.action ? shortActionName(state.action) : '';
+  const shortLabel = state.action ? actionTitle(state.action) : '';
   const picker = $('dock-anim-picker');
   picker.textContent = shortLabel ? `${shortLabel} ▾` : '静姿 ▾';
   picker.title = original;
@@ -1221,6 +1223,7 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
       const animRes = await api('preview_animation', state.entity.id, state.model.id, action.id, false, withExpressions);
       if (version !== state.revision) return false;
       setStageStatus('loading-motion', '加载动作…', false, 80);
+      reportExtraction(animRes, true);
       const ok = await viewer.applyAnimation(animRes.url, () => version === state.revision);
       if (version !== state.revision) return false;
       if (!ok) throw new Error('动作未能加载。');
@@ -1286,6 +1289,8 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
     stopPoll();
     if (version !== state.revision) return false;
     state.textures = result.textures || [];
+    degradedModel = degradedPreview(result);
+    reportExtraction(result);
     if (result.texture_error) notice(`补全贴图失败：${result.texture_error}`, { error: true });
     if (result.textures_complete || !result.textures_pending) {
       stopTexFillPoll();
@@ -1334,7 +1339,7 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
     setStageStatus(action ? 'motion' : 'static');
     drawTransport();
     syncShowcaseControls();
-    $('lod-notice').hidden = !viewer.lodOnlyWarning;
+    $('lod-notice').hidden = !viewer.lodOnlyWarning && result.status?.geometry !== 'lod_only';
     drawMeshes();
     viewer.report();
 
@@ -1387,13 +1392,14 @@ async function captureCurrentAsThumb(useCurrentCamera = false, silent = false, t
     const shot = viewer.captureThumbnail(320, 440, useCurrentCamera, shader);
     if (!shot) return;
     const hasTex = Boolean(state.textures.length > 0 || viewer.hasMappedTextures());
-    const saved = await api('save_thumb', eid, shot, hasTex);
+    const saved = await api('save_thumb', eid, shot, hasTex && !degradedModel, degradedModel);
     if (state.entity !== entity) return;
     if (saved?.url) {
       const patch = item => {
         if (!item || item.id !== eid) return;
         item.thumb_url = saved.url;
         item.thumb_ready = Boolean(saved.ready);
+        item.thumb_degraded = Boolean(saved.degraded);
         item.thumb_stale = Boolean(saved.stale);
         item.thumb_has_textures = Boolean(saved.has_textures);
       };

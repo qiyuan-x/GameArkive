@@ -12,7 +12,7 @@ from threading import Lock, RLock
 from games import get_adapter, resolve_adapter_for_directory
 from games.mapping_store import clear_mapping_cache, set_user_mappings_root
 from . import __version__
-from .bridge_client import BridgeClient
+from .bridge_client import BridgeClient, SCAN_SCHEMA
 from .export_files import ExportFiles
 from .pe_icon import ensure_game_icon
 from .contracts import AssetEntity, LibrarySnapshot, read_json, safe_name, scoped, stable_id, stamp, write_json
@@ -20,8 +20,7 @@ from .contracts import AssetEntity, LibrarySnapshot, read_json, safe_name, scope
 
 # v7: 原生标准渲染、全网格默认显示、Unity 表情 BlendShape 权重钳位修复
 THUMB_SCHEMA_VERSION = 9
-# v9：接入 HSR 角色展示状态机与伴生同名动作匹配
-GROUP_INDEX_SCHEMA_VERSION = 10
+INDEX_SCHEMA = 11
 
 
 class LibraryService:
@@ -39,6 +38,7 @@ class LibraryService:
         # 文件操作与换库互斥；预览、导出期间仍可查询配置和进度。
         self._asset_lock = RLock()
         self._catalog: dict | None = None
+        self._last_preview: Path | None = None
         self._adapter = get_adapter("")
         self._entities: dict[str, AssetEntity] = {}
         self._sections: dict[str, list] = {}
@@ -95,7 +95,7 @@ class LibraryService:
                     "name": str(raw_lib.get("name") or adapter.name),
                     "path": lib_path,
                     "catalog": str(raw_lib.get("catalog") or ""),
-                    "scopes": [s.id for s in adapter.sections()],
+                    "scopes": raw_lib.get("scopes") or [s.id for s in adapter.sections()],
                     "version": str(raw_lib.get("version") or ""),
                 })
 
@@ -183,6 +183,7 @@ class LibraryService:
             version = ((self._catalog.get("version", "") if self._catalog else "") or active.get("version", "")) if has_active else ""
             return {
                 "app_version": __version__,
+                "needs_rescan": bool(self._catalog and self._catalog.get("scan_schema") != SCAN_SCHEMA),
                 "path": active["path"] if has_active else "",
                 "theme": self._configured["theme"],
                 "sidebar_collapsed": bool(self._configured.get("sidebar_collapsed", False)),
@@ -315,9 +316,9 @@ class LibraryService:
             else:
                 adapter, detect_info = resolve_adapter_for_directory(game_path)
 
-            all_scopes = [s.id for s in adapter.sections()]
+            scan_scopes = adapter.scan_scopes_for(scopes)
             game_str = str(game_path)
-            target = self._default_library_entry(adapter.id, game_str, scopes=all_scopes,
+            target = self._default_library_entry(adapter.id, game_str, scopes=scan_scopes,
                                                  name=detect_info.game_name, version=detect_info.version)
             libraries = list(self._configured["libraries"])
             for idx, existing in enumerate(libraries):
@@ -335,11 +336,11 @@ class LibraryService:
             with tempfile.TemporaryDirectory(dir=root, prefix="update-") as tmp:
                 staging = Path(tmp) / "catalog"
                 report = self.bridge.scan_with_adapter(
-                    adapter, game_path, all_scopes, library_id=library_id, staging=staging,
+                    adapter, game_path, scan_scopes, library_id=library_id, staging=staging,
                 )
                 target["catalog"] = report["id"]
                 target["version"] = report.get("version") or target["version"]
-                target["scopes"] = report.get("scopes", all_scopes)
+                target["scopes"] = report.get("scopes", scan_scopes)
                 self.bridge.progress = {"phase": "grouping"}
                 try:
                     loaded = self._load_snapshot(target, staging if staging.is_dir() else None)
@@ -431,6 +432,7 @@ class LibraryService:
             "id": raw_catalog["id"],
             "library_id": library_id or str(raw_catalog.get("library_id") or ""),
             "root": raw_catalog["root"],
+            "scan_schema": raw_catalog.get("scan_schema", 0),
             "revision": raw_catalog.get("revision", ""),
             "adapter": raw_catalog.get("adapter", ""),
             "profile": raw_catalog.get("profile", ""),
@@ -461,7 +463,7 @@ class LibraryService:
         try:
             cat_stamp = stamp(catalog_file)
             payload = read_json(index_file)
-            if int(payload.get("schema_version", 0)) != GROUP_INDEX_SCHEMA_VERSION:
+            if int(payload.get("schema_version", 0)) != INDEX_SCHEMA:
                 return None
             if payload.get("source_stamp") != cat_stamp:
                 return None
@@ -497,7 +499,7 @@ class LibraryService:
         temp = index_file.with_suffix(".pending")
         try:
             write_json(temp, {
-                "schema_version": GROUP_INDEX_SCHEMA_VERSION,
+                "schema_version": INDEX_SCHEMA,
                 "source_stamp": stamp(catalog_file),
                 "adapter_id": adapter.id,
                 "adapter_salt": salt,
@@ -534,7 +536,8 @@ class LibraryService:
         for entity in snap.entities.values():
             entity.native = native
         try:
-            self._save_persisted_index(index_file, catalog_file, native, adapter, snap, salt)
+            if native["scan_schema"] == SCAN_SCHEMA:
+                self._save_persisted_index(index_file, catalog_file, native, adapter, snap, salt)
         except OSError:
             # 已有库在只读时仍可浏览，新扫描必须完整落盘后才能提交。
             if staged:
@@ -578,7 +581,7 @@ class LibraryService:
     def _entity_matches(card: dict, term: str) -> bool:
         return term in " ".join((
             card["name"], card["english_name"], card["full_name"], card["code"],
-            *card["model_names"], *card["variants"],
+            *card["model_names"], *card["variants"], *card.get("search_aliases", ()),
         )).casefold()
 
     @staticmethod
@@ -689,6 +692,21 @@ class LibraryService:
 
     # ==================== 3D 全身正视图封面缓存与手动刷新 ====================
 
+    @staticmethod
+    def _thumb_fingerprint(entity: AssetEntity, adapter) -> dict:
+        model = entity.default_model()
+        idle_id = model.get("idle_action_id", entity.idle_action_id)
+        idle = entity.actions.get(idle_id, {})
+        base = idle.get("base_clip")
+        return {
+            "revision": (entity.native or {}).get("revision", ""),
+            "material_version": adapter.preview_material_version(model),
+            "model_id": model.get("id", ""),
+            "idle_id": idle_id,
+            "idle_base": [base.get(k, "") for k in ("source", "cab", "path_id")] if base else None,
+            "idle_extras": idle.get("extra_clips"),
+        }
+
     def _thumb_info_for_entity(
         self, entity: AssetEntity | None, library_id: str | None = None, thumb_meta: dict | None = None, adapter=None,
     ) -> dict:
@@ -700,20 +718,17 @@ class LibraryService:
             filename = meta.get("file", "")
             version = int(meta.get("version", 0))
             candidate = self._active_thumbs_dir(library_id) / filename if filename else None
-            model_id = next(iter(entity.models), "")
-            material_version = (adapter or self._adapter).preview_material_version(entity.models.get(model_id, {}))
-            if (meta.get("revision", "") != (entity.native or {}).get("revision", "")
-                    or meta.get("material_version", 0) != material_version
-                    or meta.get("model_id", model_id) != model_id
-                    or meta.get("idle_id", entity.idle_action_id) != entity.idle_action_id
-                    or meta.get("idle_extras") != entity.actions.get(entity.idle_action_id, {}).get("extra_clips")):
+            expected = self._thumb_fingerprint(entity, adapter or self._adapter)
+            if any(meta.get(key) != value for key, value in expected.items()):
                 return {"path": None, "ready": False, "stale": True, "has_textures": False, "updated_at": 0}
             if version >= THUMB_SCHEMA_VERSION and candidate and candidate.is_file() and candidate.stat().st_size > 128:
-                has_tex = bool(meta.get("has_textures", True))
+                degraded = bool(meta.get("degraded"))
+                has_tex = not degraded and bool(meta.get("has_textures", True))
                 return {
                     "path": candidate,
                     "ready": has_tex,
-                    "stale": not has_tex,
+                    "stale": not (has_tex or degraded),
+                    "degraded": degraded,
                     "has_textures": has_tex,
                     "updated_at": int(meta.get("updated_at", 0)),
                 }
@@ -724,7 +739,7 @@ class LibraryService:
         """返回实体的有效 3D 封面信息；低于当前 schema 版本（如旧黑图）视为待生成不展示。"""
         return self._thumb_info_for_entity(self._entities.get(entity_id))
 
-    def save_3d_thumb(self, entity_id: str, data_url: str, has_textures: bool = True) -> dict:
+    def save_3d_thumb(self, entity_id: str, data_url: str, has_textures: bool = True, degraded: bool = False) -> dict:
         if not isinstance(data_url, str):
             raise ValueError("缩略图数据无效。")
         if data_url.startswith("data:image/webp;base64,"):
@@ -759,29 +774,20 @@ class LibraryService:
             self._thumb_meta[entity.thumb_key] = {
                 "file": filename,
                 "version": THUMB_SCHEMA_VERSION,
-                "material_version": self._adapter.preview_material_version(next(iter(entity.models.values()), {})),
-                "revision": (entity.native or {}).get("revision", ""),
-                "model_id": next(iter(entity.models), ""),
-                "idle_id": entity.idle_action_id,
-                "idle_extras": entity.actions.get(entity.idle_action_id, {}).get("extra_clips"),
-                "has_textures": bool(has_textures),
+                **self._thumb_fingerprint(entity, self._adapter),
+                "has_textures": bool(has_textures and not degraded),
+                "degraded": degraded,
                 "updated_at": ts,
             }
             self._save_thumb_meta()
-            return {
-                "path": target,
-                "ready": bool(has_textures),
-                "stale": not bool(has_textures),
-                "has_textures": bool(has_textures),
-                "updated_at": ts,
-            }
+            return self.thumb_info(entity_id)
 
     def invalidate_entity_thumb(self, entity_id: str, clear_model_cache: bool = True) -> dict:
         with self._asset_lock, self._lock:
             entity = self._get(entity_id)
             self._remove_thumb_files_locked(entity.thumb_key)
             if clear_model_cache and entity.native and entity.models:
-                first_model = next(iter(entity.models.values()))
+                first_model = entity.default_model()
                 self.bridge.invalidate_model_cache(entity.native, first_model)
             self._save_thumb_meta()
             return {"id": entity_id, "cleared": True}
@@ -794,11 +800,11 @@ class LibraryService:
                 if not isinstance(entity, AssetEntity):
                     continue
                 info = self.thumb_info(entity.id)
-                if mode == "stale" and info["ready"]:
+                if mode == "stale" and (info["ready"] or info.get("degraded")):
                     continue
                 self._remove_thumb_files_locked(entity.thumb_key)
                 if clear_model_cache and entity.native and entity.models:
-                    first_model = next(iter(entity.models.values()))
+                    first_model = entity.default_model()
                     self.bridge.invalidate_model_cache(entity.native, first_model)
                 cleared_ids.append(entity.id)
             self._save_thumb_meta()
@@ -824,12 +830,12 @@ class LibraryService:
 
     def _selection(self, entity_id: str, model_id: str | None = None, action_id: str | None = None):
         entity = self._get(entity_id)
-        chosen_model_id = model_id or next(iter(entity.models), None)
+        chosen_model_id = model_id or entity.default_model().get("id")
         if not chosen_model_id or chosen_model_id not in entity.models:
             raise ValueError("未找到选中的模型外观。")
         model = entity.models[chosen_model_id]
         if action_id:
-            if model.get("static_only") or model.get("is_weapon"):
+            if model.get("static_only"):
                 raise ValueError("独立部件不支持人物动作。")
             if action_id not in entity.actions:
                 raise ValueError("未找到选中的动作。")
@@ -871,20 +877,21 @@ class LibraryService:
                     rebase_bone=rebase_bone,
                     background=background,
                     require_manifest=require_manifest,
-                    material_version=adapter.preview_material_version(model),
-                    texture_slots=adapter.preview_texture_slots,
-                    material_properties=adapter.preview_material_properties,
+                    **adapter.preview_options(model),
                     anim_only=bool(anim_only and action),
                     motion_only=motion_only,
                     include_expressions=include_expressions,
                 )
+            if not anim_only and not background:
+                self._last_preview = file_path
             textures = [] if (anim_only and action) else self.bridge.list_preview_textures(file_path, self._adapter.classify_texture)
-            if not entity.sample and not anim_only and not all_textures and not background:
+            if not entity.sample and not anim_only and not all_textures and not background and not require_manifest:
                 # 前台秒开 BaseColor 后，立即入队低占用后台断点补全剩余贴图（法线/遮罩/光照/MatCap）
                 self.bridge.enqueue_full_textures(
                     entity.native,
                     model,
                     aux_cabs=model.get("aux_cabs") or entity.aux_cabs,
+                    **self._adapter.preview_options(model),
                 )
             return file_path, (action["label"] if action else None), textures
 
@@ -896,15 +903,20 @@ class LibraryService:
                 fbx_file = model["path"]
                 return fbx_file, self.bridge.list_preview_textures(fbx_file, self._adapter.classify_texture), True, False
             folder = self.bridge.model_cache_folder(entity.native, model)
-            complete, pending = self.bridge.full_textures_state(folder)
+            complete, pending = self.bridge.full_textures_state(
+                folder, entity.native.get("revision", ""), self._adapter.preview_material_version(model))
             if not complete and not pending and folder.is_dir() and not self.bridge.texture_error(folder):
                 # 若上次中途退出导致未写完整标记，重进查看器时自动续传剩余贴图
                 pending = self.bridge.enqueue_full_textures(
                     entity.native,
                     model,
                     aux_cabs=model.get("aux_cabs") or entity.aux_cabs,
+                    **self._adapter.preview_options(model),
                 )
-            fbx_file = next((p for p in sorted(folder.glob("*.fbx")) if not p.name.startswith("anim_")), None) if folder.is_dir() else None
+            fbx_file = self._last_preview
+            if not fbx_file or fbx_file.parent != folder or not fbx_file.is_file():
+                fbx_file = next((p for p in sorted(folder.glob("*.fbx")) if not p.name.startswith("anim_")
+                                 and not p.name.endswith(".pending.fbx")), None)
             if fbx_file is None:
                 return None, [], complete, pending
             return fbx_file, self.bridge.list_preview_textures(fbx_file, self._adapter.classify_texture), complete, pending
@@ -1024,7 +1036,8 @@ class LibraryService:
             else:
                 folder = self.bridge.model_cache_folder(entity.native, model)
                 if filename is None or not scoped(folder, filename).is_file():
-                    self.bridge.ensure_full_textures(entity.native, model, model.get("aux_cabs") or entity.aux_cabs)
+                    self.bridge.ensure_full_textures(entity.native, model, model.get("aux_cabs") or entity.aux_cabs,
+                                                     **self._adapter.preview_options(model))
                 source = next((f for f in sorted(folder.glob("*.fbx")) if not f.name.startswith("anim_")),
                               folder / "static.fbx")
             textures = self.bridge.list_preview_textures(source, self._adapter.classify_texture)

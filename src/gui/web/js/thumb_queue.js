@@ -12,6 +12,13 @@ const MAX_EXTRACT_CONCURRENCY = 1;
 const RENDERER_IDLE_DISPOSE_MS = 15000;
 const BATCH_POLITE_DELAY_MS = 140;
 
+export function degradedPreview(result) {
+  const status = result?.status || {};
+  return Boolean(result?.degraded || result?.diagnostics?.unresolved_refs ||
+    ['none', 'unresolved', 'partial'].includes(status.material) ||
+    ['none', 'missing', 'partial'].includes(status.texture));
+}
+
 class ParallelThumbRefresher {
   constructor() {
     this.renderer = null;
@@ -162,7 +169,7 @@ class ParallelThumbRefresher {
         return { ...this._batch, cancelled: true };
       }
       // 若暂停期间用户在 3D 查看器中已自动生成该卡片封面，则跳过不重复生成
-      if (skipReady && item.thumb_ready) {
+      if (item.thumb_degraded || (skipReady && item.thumb_ready)) {
         this._batch.done += 1;
         this._batch.remaining = Math.max(0, this._batch.total - this._batch.done);
         this._batch.ok += 1;
@@ -239,12 +246,15 @@ class ParallelThumbRefresher {
       const res = await api('model_textures', item.id, item.default_model_id);
       if (res.error) throw new Error(res.error);
       if (res.textures?.length) preview.textures = res.textures;
+      if (res.status) preview.status = res.status;
+      if (res.diagnostics) preview.diagnostics = res.diagnostics;
+      preview.degraded = res.degraded ?? preview.degraded;
       if (res.complete || !res.pending) return;
       await new Promise(resolve => setTimeout(resolve, 450));
     }
   }
 
-  refreshItem(item) {
+  refreshItem(item, force = false) {
     if (!item || !item.default_model_id || this.activeIds.has(item.id)) {
       return Promise.resolve(false);
     }
@@ -267,7 +277,7 @@ class ParallelThumbRefresher {
             let preview = null;
             if (item.idle_action_id) {
               try {
-                preview = await api('preview', item.id, item.default_model_id, item.idle_action_id, false, false, true);
+                preview = await api('preview', item.id, item.default_model_id, item.idle_action_id, false, force, true);
               } catch {
                 preview = null;
               }
@@ -277,7 +287,7 @@ class ParallelThumbRefresher {
               return;
             }
             if (!preview?.url) {
-              preview = await api('preview', item.id, item.default_model_id, null, false, false, true);
+              preview = await api('preview', item.id, item.default_model_id, null, false, force, true);
             }
             await this._waitIfPaused(myEpoch);
             if (myEpoch !== this.epoch || !preview?.url) {
@@ -309,11 +319,13 @@ class ParallelThumbRefresher {
               return;
             }
 
-            const hasTextures = Boolean(preview.has_textures || renderRes.hasMappedTexture);
-            const saved = await api('save_thumb', item.id, renderRes.dataUrl, hasTextures);
+            const degraded = degradedPreview(preview);
+            const hasTextures = !degraded && Boolean(preview.has_textures || renderRes.hasMappedTexture);
+            const saved = await api('save_thumb', item.id, renderRes.dataUrl, hasTextures, degraded);
             if (myEpoch === this.epoch && saved?.url) {
               item.thumb_url = saved.url;
               item.thumb_ready = Boolean(saved.ready);
+              item.thumb_degraded = Boolean(saved.degraded);
               item.thumb_stale = Boolean(saved.stale);
               item.thumb_has_textures = Boolean(saved.has_textures);
               this.onCardState?.(item.id, 'done', item);

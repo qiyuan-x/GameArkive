@@ -1,18 +1,43 @@
 using AnimeStudio;
+using System.Diagnostics;
 using System.Text.Json;
 
 namespace GameArkive.Bridge;
 
 internal static partial class ServeEngine
 {
-    private sealed record ModelLoadPlan(
-        Dictionary<string, HashSet<long>> Offsets, List<string>? WholeFiles, bool AuxIncluded)
+    private const int MaxDependencyCabs = 512;
+    private const int MaxDependencyDepth = 12;
+    private const int MaxDiscoveryMilliseconds = 15000;
+
+    private sealed class ModelLoadPlan(
+        Dictionary<string, HashSet<long>> offsets, List<string>? wholeFiles, int cabCount, string? truncated)
     {
+        public bool AuxIncluded { get; private set; }
+        public string? Limit { get; private set; } = truncated;
+
+        public void IncludeAux(List<(string fullPath, long offset)> aux)
+        {
+            if (AuxIncluded) return;
+            AuxIncluded = true;
+            int remaining = MaxDependencyCabs - cabCount;
+            foreach (var (path, offset) in aux)
+            {
+                if (offsets.TryGetValue(path, out var existing) && existing.Contains(offset)) continue;
+                if (remaining-- <= 0) { Limit ??= "cab_count"; break; }
+                AddOffset(offsets, path, offset);
+            }
+        }
+
+        public string? Truncation(JsonElement request) =>
+            Limit ?? (AuxIncluded && request.TryGetProperty("aux_truncated", out var cut) && cut.ValueKind == JsonValueKind.True
+                ? "aux_count" : null);
+
         public AssetsManager Load(Game game, CabMapLookup index) =>
-            index.LoadCleanOffsets(game, Offsets, WholeFiles);
+            index.LoadCleanOffsets(game, offsets, wholeFiles);
     }
 
-    private static List<(string fullPath, long offset)> ReadAuxOffsets(JsonElement req, string gameRoot, bool animOnly)
+    private static List<(string fullPath, long offset)> ReadAuxOffsets(JsonElement req, string gameRoot, bool animOnly, CabMapLookup index)
     {
         var auxOffsets = new List<(string fullPath, long offset)>();
         if (!animOnly && req.TryGetProperty("aux_cabs", out var auxEl) && auxEl.ValueKind == JsonValueKind.Array)
@@ -25,20 +50,21 @@ internal static partial class ServeEngine
                 {
                     var full = Path.GetFullPath(Path.Combine(gameRoot, rel));
                     if (File.Exists(full)) auxOffsets.Add((full, off));
+                    else index.RecordMissing(full);
                 }
             }
         }
         return auxOffsets;
     }
 
-    private sealed record ClipRef(string SourcePath, long PathId, long Offset);
+    private sealed record ClipRef(string SourcePath, long PathId, long Offset, string Cab);
 
     // FBX 和后台补图必须使用同一套依赖发现和整包回退规则。
     private static ModelLoadPlan DiscoverModel(Game game, CabMapLookup cabIndex, string modelPath, long modelId,
-        long modelOffset, List<(string fullPath, long offset)> auxOffsets, bool animOnly = false,
+        long modelOffset, List<(string fullPath, long offset)> auxOffsets, string modelCab, bool animOnly = false,
         string? clipPath = null, long? clipId = null, long clipOffset = -1,
         string? baseClipPath = null, long? baseClipId = null, long baseClipOffset = -1,
-        List<ClipRef>? extraClips = null, bool includeShapes = false)
+        List<ClipRef>? extraClips = null, bool includeShapes = false, string clipCab = "", string baseCab = "")
     {
         var finalOffsets = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
 
@@ -63,238 +89,150 @@ internal static partial class ServeEngine
         bool usedWholeFileFallback = modelOffset < 0 || (clipPath != null && clipOffset < 0)
             || (baseClipPath != null && baseClipOffset < 0)
             || (extraClips != null && extraClips.Any(ec => ec.Offset < 0));
+        var clock = Stopwatch.StartNew();
         AssetsManager probeMgr = !usedWholeFileFallback
             ? cabIndex.LoadCleanOffsets(game, finalOffsets)
             : cabIndex.LoadCleanWholeFiles(game, fallbackFiles.ToArray());
 
-        var probedCabs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var queuedFinalCabs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var nextProbeCabs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        bool hasMissingMeshOrAvatar = false;
-        bool hasLodNode = false;
-
+        int cabCount = 0;
+        string? truncated = null;
+        bool hasMissingMeshOrAvatar = false, hasLodNode = false;
         try
         {
-            var probeModel = Find<GameObject>(probeMgr, modelPath, modelId);
-            AnimationClip? probeClip = clipPath != null && clipId.HasValue
-                ? AnimationReader.TryFindOrReadClip(probeMgr, clipPath, clipId.Value)
-                : null;
-
-            var missingClip = clipId.HasValue && probeClip == null;
-            var missingBase = baseClipId.HasValue && baseClipPath != null &&
-                !probeMgr.assetsFileList.Any(f => f.m_Objects.Any(o =>
-                    o.m_PathID == baseClipId.Value && (ClassIDType)o.classID == ClassIDType.AnimationClip));
-            var missingExtra = extraClips != null && extraClips.Any(ec =>
-                !probeMgr.assetsFileList.Any(f => f.m_Objects.Any(o =>
-                    o.m_PathID == ec.PathId && (ClassIDType)o.classID == ClassIDType.AnimationClip)));
-            if (!usedWholeFileFallback && (probeModel == null || missingClip || missingBase || missingExtra))
+            bool HasClip(string source, long id, string cab) => probeMgr.assetsFileList.Any(f =>
+                CabMapLookup.Matches(f, source, cab) && f.m_Objects.Any(o =>
+                    o.m_PathID == id && (ClassIDType)o.classID == ClassIDType.AnimationClip));
+            var probeModel = Find<GameObject>(probeMgr, modelPath, modelId, modelCab);
+            if (!usedWholeFileFallback && (probeModel == null ||
+                (clipId.HasValue && !HasClip(clipPath!, clipId.Value, clipCab)) ||
+                (baseClipId.HasValue && !HasClip(baseClipPath!, baseClipId.Value, baseCab)) ||
+                extraClips?.Any(ec => !HasClip(ec.SourcePath, ec.PathId, ec.Cab)) == true))
             {
                 probeMgr.Clear();
                 probeMgr = cabIndex.LoadCleanWholeFiles(game, fallbackFiles.ToArray());
                 usedWholeFileFallback = true;
-                probeModel = Find<GameObject>(probeMgr, modelPath, modelId);
-                if (clipPath != null && clipId.HasValue)
-                    probeClip = AnimationReader.TryFindOrReadClip(probeMgr, clipPath, clipId.Value);
+                probeModel = Find<GameObject>(probeMgr, modelPath, modelId, modelCab);
             }
-
             if (probeModel == null)
                 throw new InvalidOperationException(WithLoggerHint("资源包中未找到选定模型。"));
-            if (clipId.HasValue && probeClip == null)
+            if (clipId.HasValue && !HasClip(clipPath!, clipId.Value, clipCab))
+                throw new InvalidOperationException(WithLoggerHint("资源包中未找到选定动作。"));
+
+            // 同层合并加载；只遍历指针实际引用的对象，不把依赖包中的其他预制体引入模型。
+            var locations = new Dictionary<string, (string fullPath, long offset)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in probeMgr.assetsFileList)
+                locations.TryAdd(file.fileName, (file.originalPath, file.offset));
+            if (locations.Count > MaxDependencyCabs) truncated = "cab_count";
+            var seen = new HashSet<(string, long)>();
+            var pending = new Queue<(string cab, long id, Type type, int depth)>();
+            var local = new Queue<AnimeStudio.Object>();
+            int depth = 0;
+            local.Enqueue(probeModel);
+
+            bool TimedOut()
             {
-                bool hasClip = probeMgr.assetsFileList.Any(sf =>
-                    sf.m_Objects.Any(oi => oi.m_PathID == clipId.Value && (ClassIDType)oi.classID == ClassIDType.AnimationClip));
-                throw new InvalidOperationException(WithLoggerHint(hasClip
-                    ? "底层读取器暂不支持该版本的骨骼动画格式。"
-                    : "资源包中未找到选定动作。"));
+                if (clock.ElapsedMilliseconds < MaxDiscoveryMilliseconds) return false;
+                truncated = "time";
+                return true;
             }
 
-            foreach (var sf in probeMgr.assetsFileList)
+            void Follow<T>(SerializedFile owner, PPtr<T>? ptr, bool inspect = false, bool mesh = false)
+                where T : AnimeStudio.Object
             {
-                if (!string.IsNullOrWhiteSpace(sf.fileName))
+                if (ptr == null || ptr.m_PathID == 0 || TimedOut()) return;
+                if (ptr.m_FileID == 0)
                 {
-                    probedCabs.Add(sf.fileName);
-                    queuedFinalCabs.Add(sf.fileName);
+                    if (inspect && ptr.TryGet(out var target)) local.Enqueue(target);
+                    else if (mesh && !ptr.TryGet(out _)) hasMissingMeshOrAvatar = true;
+                    return;
                 }
-            }
-
-            void QueueFinalOnly(string cab, bool isMeshOrAvatar = false)
-            {
-                if (string.IsNullOrWhiteSpace(cab)) return;
-                if (!queuedFinalCabs.Add(cab)) return;
-                if (cabIndex.TryResolveCab(cab, out var recs))
-                    AddOffset(finalOffsets, recs[0].fullPath, recs[0].offset);
-                else if (isMeshOrAvatar)
-                    hasMissingMeshOrAvatar = true;
-            }
-
-            void QueueProbeAndFinal(string cab)
-            {
-                if (string.IsNullOrWhiteSpace(cab)) return;
-                QueueFinalOnly(cab);
-                if (!probedCabs.Contains(cab))
-                    nextProbeCabs.Add(cab);
-            }
-
-            void InspectMaterialTextures(Material mat)
-            {
-                if (mat.m_SavedProperties?.m_TexEnvs == null) return;
-                foreach (var te in mat.m_SavedProperties.m_TexEnvs)
+                var cab = ExternalCab(owner, ptr);
+                if (string.IsNullOrEmpty(cab)) return;
+                if (!locations.ContainsKey(cab))
                 {
-                    var texCab = ExternalCab(mat.assetsFile, te.Value.m_Texture);
-                    if (!string.IsNullOrEmpty(texCab)) QueueFinalOnly(texCab);
+                    if (depth >= MaxDependencyDepth) { truncated ??= "depth"; return; }
+                    if (locations.Count >= MaxDependencyCabs) { truncated ??= "cab_count"; return; }
+                    if (!cabIndex.TryResolveObject(game, cab, ptr.m_PathID, typeof(T), out var loc))
+                    {
+                        if (mesh) hasMissingMeshOrAvatar = true;
+                        return;
+                    }
+                    locations[cab] = loc;
+                    AddOffset(finalOffsets, loc.fullPath, loc.offset);
                 }
+                if (!inspect || seen.Contains((cab, ptr.m_PathID))) return;
+                if (ptr.TryGet(out var loaded)) local.Enqueue(loaded);
+                else if (depth >= MaxDependencyDepth) truncated ??= "depth";
+                else pending.Enqueue((cab, ptr.m_PathID, typeof(T), depth + 1));
             }
 
-            void WalkDiscovery(GameObject go, HashSet<GameObject> visited)
+            void Inspect(AnimeStudio.Object obj)
             {
-                if (!visited.Add(go)) return;
-                if (LodPathRe.IsMatch(go.m_Name ?? "")) hasLodNode = true;
-
-                foreach (var comp in go.m_Components)
+                var file = obj.assetsFile;
+                if (!seen.Add((file.fileName, obj.m_PathID))) return;
+                switch (obj)
                 {
-                    var compCab = ExternalCab(go.assetsFile, comp);
-                    if (!string.IsNullOrEmpty(compCab))
-                    {
-                        QueueProbeAndFinal(compCab);
-                        continue;
-                    }
-                    if (!comp.TryGet(out var obj)) continue;
-
-                    if (obj is Transform tr)
-                    {
-                        foreach (var childPtr in tr.m_Children)
+                    case GameObject go:
+                        if (LodPathRe.IsMatch(go.m_Name ?? "")) hasLodNode = true;
+                        foreach (var component in go.m_Components) Follow(file, component, inspect: true);
+                        break;
+                    case Transform tr:
+                        Follow(file, tr.m_GameObject, inspect: true);
+                        foreach (var child in tr.m_Children) Follow(file, child, inspect: true);
+                        break;
+                    case Renderer renderer:
+                        if (renderer is SkinnedMeshRenderer skin)
                         {
-                            var childCab = ExternalCab(tr.assetsFile, childPtr);
-                            if (!string.IsNullOrEmpty(childCab))
-                            {
-                                QueueProbeAndFinal(childCab);
-                                continue;
-                            }
-                            if (!childPtr.TryGet(out Transform childTr)) continue;
-                            var goCab = ExternalCab(childTr.assetsFile, childTr.m_GameObject);
-                            if (!string.IsNullOrEmpty(goCab))
-                            {
-                                QueueProbeAndFinal(goCab);
-                                continue;
-                            }
-                            if (childTr.m_GameObject.TryGet(out var childGo) && childGo != null)
-                                WalkDiscovery(childGo, visited);
-                        }
-                    }
-                    else if (obj is SkinnedMeshRenderer smr)
-                    {
-                        // 表情名称来自蒙皮网格，预览轨道不需要加载材质或贴图。
-                        if ((!animOnly || includeShapes) && smr.m_Mesh != null && smr.m_Mesh.m_PathID != 0)
-                        {
-                            var mc = ExternalCab(smr.assetsFile, smr.m_Mesh);
-                            if (!string.IsNullOrEmpty(mc)) QueueFinalOnly(mc, isMeshOrAvatar: true);
-                            else if (!smr.m_Mesh.TryGet(out _)) hasMissingMeshOrAvatar = true;
+                            if (!animOnly || includeShapes) Follow(file, skin.m_Mesh, mesh: true);
+                            Follow(file, skin.m_RootBone);
+                            if (skin.m_Bones != null)
+                                foreach (var bone in skin.m_Bones) Follow(file, bone);
                         }
                         if (!animOnly)
-                        {
-                            foreach (var mp in smr.m_Materials)
-                            {
-                                if (mp == null || mp.m_PathID == 0) continue;
-                                var matCab = ExternalCab(smr.assetsFile, mp);
-                                if (!string.IsNullOrEmpty(matCab)) QueueProbeAndFinal(matCab);
-                                else if (mp.TryGet(out var localMat) && localMat != null) InspectMaterialTextures(localMat);
-                            }
-                        }
-                        if (smr.m_RootBone != null && smr.m_RootBone.m_PathID != 0)
-                        {
-                            var rc = ExternalCab(smr.assetsFile, smr.m_RootBone);
-                            if (!string.IsNullOrEmpty(rc)) QueueFinalOnly(rc);
-                        }
-                        if (smr.m_Bones != null)
-                        {
-                            foreach (var bp in smr.m_Bones)
-                            {
-                                if (bp == null || bp.m_PathID == 0) continue;
-                                var bc = ExternalCab(smr.assetsFile, bp);
-                                if (!string.IsNullOrEmpty(bc)) QueueFinalOnly(bc);
-                            }
-                        }
-                    }
-                    else if (obj is MeshFilter mf)
-                    {
-                        if (!animOnly && mf.m_Mesh != null && mf.m_Mesh.m_PathID != 0)
-                        {
-                            var mc = ExternalCab(mf.assetsFile, mf.m_Mesh);
-                            if (!string.IsNullOrEmpty(mc)) QueueFinalOnly(mc, isMeshOrAvatar: true);
-                            else if (!mf.m_Mesh.TryGet(out _)) hasMissingMeshOrAvatar = true;
-                        }
-                    }
-                    else if (obj is MeshRenderer mr)
-                    {
-                        if (!animOnly)
-                        {
-                            foreach (var mp in mr.m_Materials)
-                            {
-                                if (mp == null || mp.m_PathID == 0) continue;
-                                var matCab = ExternalCab(mr.assetsFile, mp);
-                                if (!string.IsNullOrEmpty(matCab)) QueueProbeAndFinal(matCab);
-                                else if (mp.TryGet(out var localMat) && localMat != null) InspectMaterialTextures(localMat);
-                            }
-                        }
-                    }
-                    else if (obj is Animator anim)
-                    {
-                        if (anim.m_Avatar != null && anim.m_Avatar.m_PathID != 0)
-                        {
-                            var ac = ExternalCab(anim.assetsFile, anim.m_Avatar);
-                            if (!string.IsNullOrEmpty(ac)) QueueFinalOnly(ac, isMeshOrAvatar: true);
-                            else if (!anim.m_Avatar.TryGet(out _)) hasMissingMeshOrAvatar = true;
-                        }
-                    }
+                            foreach (var mat in renderer.m_Materials) Follow(file, mat, inspect: true);
+                        break;
+                    case MeshFilter filter when !animOnly:
+                        Follow(file, filter.m_Mesh, mesh: true);
+                        break;
+                    case Animator animator:
+                        Follow(file, animator.m_Avatar, mesh: true);
+                        break;
+                    case Material mat when !animOnly:
+                        Follow(file, mat.m_Shader);
+                        if (mat.m_SavedProperties?.m_TexEnvs != null)
+                            foreach (var env in mat.m_SavedProperties.m_TexEnvs) Follow(file, env.Value.m_Texture);
+                        break;
                 }
             }
 
-            // Hop 0: 扫描主模型子树
-            WalkDiscovery(probeModel, new HashSet<GameObject>());
-
-            // Hop 1..3: 仅用轻量独立 AssetsManager 探测外部 Material 与子预制体 CAB（不加载 Mesh/Texture2D）
-            for (int hop = 0; hop < 3 && nextProbeCabs.Count > 0; hop++)
+            while (!TimedOut())
             {
-                var batchEntries = new List<(string fullPath, long offset)>();
-                foreach (var cab in nextProbeCabs)
+                while (local.TryDequeue(out var obj) && !TimedOut()) Inspect(obj);
+                if (pending.Count == 0 || TimedOut()) break;
+                depth = pending.Peek().depth;
+                var batch = new Dictionary<(string cab, long id), Type>();
+                while (pending.TryPeek(out var target) && target.depth == depth)
                 {
-                    probedCabs.Add(cab);
-                    if (cabIndex.TryResolveCab(cab, out var recs))
-                        batchEntries.Add(recs[0]);
+                    pending.Dequeue();
+                    if (!seen.Contains((target.cab, target.id))) batch[(target.cab, target.id)] = target.type;
                 }
-                nextProbeCabs.Clear();
-                if (batchEntries.Count == 0) break;
-
+                if (batch.Count == 0) continue;
                 probeMgr.Clear();
-                probeMgr = cabIndex.LoadCleanOffsets(game, batchEntries);
-
-                if (!animOnly)
+                probeMgr = cabIndex.LoadCleanOffsets(game, batch.Keys.Select(k => locations[k.cab]).Distinct());
+                foreach (var file in probeMgr.assetsFileList)
                 {
-                    foreach (var mat in probeMgr.assetsFileList.SelectMany(f => f.Objects).OfType<Material>())
-                        InspectMaterialTextures(mat);
-                }
-
-                var subVisited = new HashSet<GameObject>();
-                foreach (var subGo in probeMgr.assetsFileList.SelectMany(f => f.Objects).OfType<GameObject>())
-                {
-                    // 只对有渲染/子节点组件的外部预制体继续向下发现
-                    if (subGo.m_Components.Count > 1)
-                        WalkDiscovery(subGo, subVisited);
+                    foreach (var obj in file.Objects)
+                        if (batch.TryGetValue((file.fileName, obj.m_PathID), out var type) && type.IsInstanceOfType(obj))
+                            local.Enqueue(obj);
                 }
             }
+            cabCount = locations.Count;
         }
-        finally
-        {
-            probeMgr.Clear();
-        }
+        finally { probeMgr.Clear(); }
 
-        // 若是 ZZZ 等含分离高精网格的游戏，且主模型存在未解析网格或低模代理，则在唯一一次干净加载中直接并入 aux_cabs
-        bool auxIncluded = false;
+        var plan = new ModelLoadPlan(finalOffsets, usedWholeFileFallback ? fallbackFiles : null, cabCount, truncated);
         if (auxOffsets.Count > 0 && (hasMissingMeshOrAvatar || hasLodNode))
-        {
-            foreach (var (fp, off) in auxOffsets) AddOffset(finalOffsets, fp, off);
-            auxIncluded = true;
-        }
-        return new ModelLoadPlan(finalOffsets, usedWholeFileFallback ? fallbackFiles : null, auxIncluded);
+            plan.IncludeAux(auxOffsets);
+        return plan;
     }
 }

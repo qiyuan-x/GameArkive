@@ -190,7 +190,8 @@ export async function runSync(path = null, adapterOverride = null) {
   $('cancel-scan').hidden = false;
   $('scan-progress-wrap').hidden = false;
   $('scan-progress-bar').style.width = '0%';
-  setStatus('正在检索资源包…');
+  const upgrading = state.config?.needs_rescan && (!path || path === state.config.path);
+  setStatus(upgrading ? '索引结构升级，本次将完整刷新' : '正在检索资源包…');
 
   let watching = true;
   const timer = setInterval(async () => {
@@ -222,7 +223,7 @@ export async function runSync(path = null, adapterOverride = null) {
 
     await onLibraryChanged?.(null);
 
-    const modeLabel = info.cached ? '目录无变化' : (info.incremental ? `增量更新 ${info.scanned} 个包` : '扫描完成');
+    const modeLabel = info.schema_upgraded ? '索引结构已升级，完整刷新完成' : info.cached ? '目录无变化' : (info.incremental ? `增量更新 ${info.scanned} 个包` : '扫描完成');
     const summary = (state.sections || [])
       .map(s => (info.counts?.[s.id] ? `${s.label} ${info.counts[s.id]}` : ''))
       .filter(Boolean)

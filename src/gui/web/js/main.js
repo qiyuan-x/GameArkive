@@ -142,6 +142,9 @@ async function openSection(sectionId, { keepSearch = false } = {}) {
 async function refreshConfig(updated = null) {
   try {
     const cfg = updated || await api('configuration');
+    if (cfg.needs_rescan && (!state.config?.needs_rescan || state.config.active_library !== cfg.active_library)) {
+      notice('当前库使用旧索引，建议更新扫描。');
+    }
     state.config = cfg;
     state.sections = cfg.sections || [];
     if (!state.sections.length) {

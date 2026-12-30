@@ -25,6 +25,22 @@ internal sealed class CabMapLookup
         _offsetsField = typeof(AssetsHelper).GetField("Offsets", staticFlags)!;
     }
 
+    public HashSet<string> StaleIndexSources { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> MissingSources { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public void ResetDiagnostics()
+    {
+        StaleIndexSources.Clear();
+        MissingSources.Clear();
+    }
+
+    public void RecordMissing(string path)
+    {
+        var relative = Path.GetRelativePath(_gameRoot, path).Replace('\\', '/');
+        StaleIndexSources.Add(relative);
+        MissingSources.Add(relative);
+    }
+
     public bool IsLoaded => _loaded;
     public int Count => _entries.Count;
 
@@ -107,28 +123,52 @@ internal sealed class CabMapLookup
         _loaded = true;
     }
 
-    public bool TryResolveCab(string cabName, out List<(string fullPath, long offset)> records)
+    internal static bool Matches(SerializedFile file, string? source, string? cab) =>
+        (string.IsNullOrEmpty(source) ||
+         string.Equals(file.originalPath, source, StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(file.fullName, source, StringComparison.OrdinalIgnoreCase)) &&
+        (string.IsNullOrEmpty(cab) || string.Equals(file.fileName, cab, StringComparison.OrdinalIgnoreCase));
+
+    public bool TryResolveObject(Game game, string cab, long id, Type type,
+        out (string fullPath, long offset) location)
     {
-        if (string.IsNullOrWhiteSpace(cabName))
+        location = default;
+        if (!TryResolveCab(cab, out var records))
         {
-            records = null!;
+            MissingSources.Add(cab);
             return false;
         }
+        var original = _entries.TryGetValue(cab, out var all) ? all : _entries[Path.GetFileName(cab)];
+        location = records[0];
+        if (original[0] == location) return true;
+
+        // 首选包缺失时只接受包含目标 CAB、PathID 和对象类型的回退包。
+        var check = LoadCleanOffsets(game, new[] { location });
+        try
+        {
+            var source = location.fullPath;
+            if (check.assetsFileList.Any(f => Matches(f, source, Path.GetFileName(cab)) &&
+                    f.Objects.Any(o => o.m_PathID == id && type.IsInstanceOfType(o)))) return true;
+            MissingSources.Add(cab);
+            return false;
+        }
+        finally { check.Clear(); }
+    }
+
+    public bool TryResolveCab(string cabName, out List<(string fullPath, long offset)> records)
+    {
+        records = [];
+        if (string.IsNullOrWhiteSpace(cabName)) return false;
         EnsureLoaded();
-        if (_entries.TryGetValue(cabName, out var found) && found.Count > 0)
+        if (!_entries.TryGetValue(cabName, out var found) &&
+            !_entries.TryGetValue(Path.GetFileName(cabName), out found)) return false;
+        // 不改索引本身，热更新过程中包可能消失或重新出现。
+        foreach (var record in found)
         {
-            records = found;
-            return true;
+            if (File.Exists(record.fullPath)) records.Add(record);
+            else RecordMissing(record.fullPath);
         }
-        var baseName = Path.GetFileName(cabName);
-        if (!string.Equals(baseName, cabName, StringComparison.OrdinalIgnoreCase) &&
-            _entries.TryGetValue(baseName, out found) && found.Count > 0)
-        {
-            records = found;
-            return true;
-        }
-        records = null!;
-        return false;
+        return records.Count > 0;
     }
 
     /// <summary>
@@ -146,7 +186,8 @@ internal sealed class CabMapLookup
         var offsetsDict = (Dictionary<string, HashSet<long>>)_offsetsField.GetValue(null)!;
         foreach (var kv in offsetsByFile)
         {
-            if (kv.Value.Count == 0 || !File.Exists(kv.Key)) continue;
+            if (kv.Value.Count == 0) continue;
+            if (!File.Exists(kv.Key)) { RecordMissing(kv.Key); continue; }
             if (wholeFiles != null && wholeFiles.Contains(kv.Key, StringComparer.OrdinalIgnoreCase)) continue;
             offsetsDict[kv.Key] = new HashSet<long>(kv.Value);
             validFiles.Add(kv.Key);
@@ -173,7 +214,7 @@ internal sealed class CabMapLookup
         {
             if (offset < 0 || string.IsNullOrWhiteSpace(fullPath)) continue;
             var norm = Path.GetFullPath(fullPath);
-            if (!File.Exists(norm)) continue;
+            if (!File.Exists(norm)) { RecordMissing(norm); continue; }
             if (!byFile.TryGetValue(norm, out var set))
                 byFile[norm] = set = new HashSet<long>();
             set.Add(offset);

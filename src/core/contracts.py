@@ -87,6 +87,10 @@ class GameDetectResult:
     version: str = ""
 
 
+def action_role(action: dict) -> str:
+    return action.get("action_role") or ("showcase_transition" if action.get("is_showcase") else "common")
+
+
 @dataclass
 class AssetEntity:
     """跨游戏统一的 3D 资产实体（角色 / NPC / 武器 / 怪物 / 场景物件等）。"""
@@ -108,6 +112,14 @@ class AssetEntity:
     action_groups: tuple[str, ...] = ("全部",)
     idle_action_id: str = ""
     showcase: dict | None = None
+    default_model_id: str = ""
+    search_aliases: tuple[str, ...] = ()
+
+    def default_model(self) -> dict:
+        if self.default_model_id in self.models:
+            return self.models[self.default_model_id]
+        return next((m for m in self.models.values() if not m.get("is_scene_alt")),
+                    next(iter(self.models.values()), {}))
 
     def card(self) -> dict:
         primary_models = [m for m in self.models.values() if not m.get("is_scene_alt")] or list(self.models.values())
@@ -115,7 +127,7 @@ class AssetEntity:
             m.get("variant_label") or ("专属武器" if m.get("is_weapon") else "默认外观")
             for m in primary_models
         ))
-        first_model = primary_models[0] if primary_models else None
+        first_model = self.default_model()
         native_name = first_model["name"] if first_model else self.code
         return {
             "id": self.id,
@@ -123,6 +135,7 @@ class AssetEntity:
             "name": self.name,
             "english_name": self.english_name,
             "full_name": self.full_name,
+            "search_aliases": list(self.search_aliases),
             "code": self.code,
             "native_name": native_name,
             "model_names": [m["name"] for m in primary_models],
@@ -130,9 +143,9 @@ class AssetEntity:
             "version": self.version,
             "variants": variants,
             "model_count": len(primary_models),
-            "action_count": len([a for a in self.actions.values() if not a.get("is_showcase")]),
+            "action_count": sum(action_role(a) != "showcase_transition" for a in self.actions.values()),
             "default_model_id": first_model["id"] if first_model else "",
-            "idle_action_id": self.idle_action_id,
+            "idle_action_id": first_model.get("idle_action_id", self.idle_action_id),
         }
 
     def detail(self) -> dict:
@@ -154,9 +167,9 @@ class AssetEntity:
                 "scene_models": item.get("scene_models") or {},
                 "is_weapon": bool(item.get("is_weapon")),
                 "component_kind": item.get("component_kind", "actor"),
-                "static_only": bool(item.get("static_only") or item.get("is_weapon")),
-                "idle_action_id": "" if item.get("static_only") or item.get("is_weapon") else (
-                    item.get("idle_action_id", self.idle_action_id)),
+                "static_only": bool(item.get("static_only")),
+                "idle_action_id": item.get("idle_action_id", "" if item.get("static_only") else self.idle_action_id),
+                "mesh_status": item.get("mesh_status", "unknown"),
                 "label": item.get("label") or item["name"],
             }
             for item in self.models.values()
@@ -170,7 +183,10 @@ class AssetEntity:
                 "variant_key": item.get("variant_key", ""),
                 "has_base_clip": bool(item.get("base_clip")),
                 "has_body": int(item.get("core_bones") or 0) > 0,
-                "is_showcase": bool(item.get("is_showcase")),
+                "action_role": action_role(item),
+                "short_name": item.get("short_name") or item["name"],
+                "motion_base": item.get("motion_base", ""),
+                "is_showcase": action_role(item) == "showcase_transition",
                 "group": item.get("group", "其他"),
                 "duration": item.get("duration"),
             }
@@ -192,8 +208,10 @@ class AssetEntity:
             "english_name": self.english_name,
             "code": self.code,
             "full_name": self.full_name,
+            "search_aliases": list(self.search_aliases),
             "has_localized_name": bool(self.has_localized_name),
             "version": self.version,
+            "default_model_id": self.default_model().get("id", ""),
             "models": self.models,
             "actions": self.actions,
             "aux_cabs": list(self.aux_cabs),
@@ -214,6 +232,8 @@ class AssetEntity:
             full_name=str(data.get("full_name", data["name"])),
             has_localized_name=bool(data.get("has_localized_name", False)),
             version=str(data.get("version", "")),
+            default_model_id=str(data.get("default_model_id") or ""),
+            search_aliases=tuple(data.get("search_aliases") or ()),
             models=dict(data.get("models") or {}),
             actions=dict(data.get("actions") or {}),
             aux_cabs=tuple(data.get("aux_cabs") or ()),

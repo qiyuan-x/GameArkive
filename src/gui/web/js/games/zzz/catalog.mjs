@@ -27,7 +27,7 @@ export function variantActions({ shared, own }) {
 }
 
 export function skinOverlay(mainAction, model, entity) {
-  if (!mainAction || !model || model.static_only || model.is_weapon || !entity) return null;
+  if (!mainAction || !model || (model.static_only ?? model.is_weapon) || !entity) return null;
   const key = model.variant_key;
   if (!key || key === model.motion_base || mainAction.variant_key === key) return null;
   const tail = actionTailOf(mainAction.name);
@@ -47,7 +47,7 @@ export function needsExpressions(action) {
 export function showcase(entity, model) {
   if (entity?.section !== 'agents') return null;
   const sc = entity?.showcase;
-  if (!sc?.tabs?.length || !sc?.by_variant || !model || model.static_only || model.is_weapon) {
+  if (!sc?.tabs?.length || !sc?.by_variant || !model || (model.static_only ?? model.is_weapon)) {
     return null;
   }
   const byVar = sc.by_variant;

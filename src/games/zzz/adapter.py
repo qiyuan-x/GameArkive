@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import os
 import re
-import stat
 from pathlib import Path
 
-from core.bridge_client import is_reparse
+from core.fs_utils import is_reparse, walk_package_files
 from core.contracts import AssetEntity, GameDetectResult, LibrarySnapshot, SectionSpec, safe_name
-from games.base import GameAdapter, source_order
+from games.base import GameAdapter, describe_actions, source_order
 from games.mapping_store import load_mapping, mapping_fingerprint
 from games.media import index_images, keep_image, media_item
 from . import catalog as rules
-from .materials import MATERIAL_PROPERTIES, MATERIAL_VERSION, TEXTURE_SLOTS
+from .materials import DIFFUSE_SLOTS, NON_DIFFUSE_PATTERNS, MATERIAL_PROPERTIES, MATERIAL_VERSION, TEXTURE_SLOTS
 from .motions import attach_default_tracks, companion_action
 from .metadata import (
     ACTION_GROUPS,
@@ -387,6 +385,9 @@ class ZzzAdapter(GameAdapter):
     name = "绝区零"
     bridge_game_type = "ZZZ"
     executable_names = ("ZenlessZoneZero.exe",)
+    scan_scope_deps = {"npcs": ("agents",), "props": ("npcs", "bangboos", "enemies", "wengines")}
+    preview_diffuse_slots = DIFFUSE_SLOTS
+    preview_non_diffuse_patterns = NON_DIFFUSE_PATTERNS
     preview_texture_slots = TEXTURE_SLOTS
     preview_material_properties = MATERIAL_PROPERTIES
     default_shader = "toon"
@@ -464,27 +465,8 @@ class ZzzAdapter(GameAdapter):
         sources: list[Path] = []
         for sub in ("StreamingAssets/Blocks", "Persistent/Blocks"):
             block_dir = data_dir / sub
-            if not block_dir.is_dir() or is_reparse(block_dir):
-                continue
-            try:
-                with os.scandir(block_dir) as listing:
-                    for entry in listing:
-                        try:
-                            info = entry.stat(follow_symlinks=False)
-                            if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or stat.S_ISLNK(info.st_mode):
-                                continue
-                            if not stat.S_ISREG(info.st_mode):
-                                continue
-                            if not entry.name.lower().endswith(".blk"):
-                                continue
-                            file_path = block_dir / entry.name
-                            sources.append(file_path)
-                            if file_stats is not None:
-                                file_stats[file_path] = [info.st_size, info.st_mtime_ns]
-                        except OSError:
-                            continue
-            except OSError:
-                continue
+            if block_dir.parent.is_dir() and not is_reparse(block_dir.parent):
+                sources.extend(walk_package_files(block_dir, {".blk"}, 0, file_stats, recursive=False))
 
         sources.sort()
         return sources
@@ -804,7 +786,7 @@ class ZzzAdapter(GameAdapter):
                 mapped_tail = idle_base_tail(code, key, raw_tail)
                 body = body_clips.get((base, mapped_tail)) or body_clips.get((base, raw_tail))
                 if body:
-                    clip["base_clip"] = {k: body[k] for k in ("source", "path_id", "offset") if k in body}
+                    clip["base_clip"] = {k: body[k] for k in ("source", "cab", "path_id", "offset") if k in body}
 
             # 过滤纯无主躯干的孤立动作残片（例如 Seed_Ani_Idle_Loop_01 或无 base_clip 的纯物理碎片）
             clip_list = [
@@ -1009,6 +991,7 @@ class ZzzAdapter(GameAdapter):
                 **model, "variant": "", "variant_key": "__weapon__", "variant_label": title,
                 "scene_key": "weapon", "scene_label": "音擎" if section == "wengines" else "模型",
                 "is_weapon": True, "static_mesh": True, "label": title,
+                "component_kind": "weapon", "static_only": True, "idle_action_id": "",
             }}
             entity = AssetEntity(
                 id=rid,
@@ -1119,4 +1102,7 @@ class ZzzAdapter(GameAdapter):
                                                  number=info.get("id", ""), english_name=info.get("en", "")))
         sections["drives"].sort(key=lambda item: item["number"])
         index_images(sections, image_seen, self.section_spec("images"), image_info)
+        for entity in entities.values():
+            entity.default_model_id = entity.default_model().get("id", "")
+            describe_actions(entity)
         return LibrarySnapshot(entities=entities, sections=sections)

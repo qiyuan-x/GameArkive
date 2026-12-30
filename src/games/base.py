@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
+from collections import Counter
 from pathlib import Path
 
 from core.contracts import AssetEntity, GameDetectResult, LibrarySnapshot, SectionSpec
@@ -15,11 +17,46 @@ def source_order(item: dict) -> tuple:
             item.get("cab", ""), str(item.get("path_id", "")), item.get("id", ""))
 
 
+_AUX_ACTION = re.compile(
+    r"_(?:end|start|bs|as|stop|turn(?:left|right)?|hit_[lh]|hitfly|hitshake|temp)(?:$|_)", re.I
+)
+
+
+def describe_actions(entity: AssetEntity, *, adventure_prefix: str = "") -> None:
+    """使用 Ani 命名的适配器共用的动作列表规则。"""
+    loops = {key for variant in (entity.showcase or {}).get("by_variant", {}).values()
+             for key in variant.get("states", {}).values()}
+    names = {key: re.split("_ani_", action["name"], maxsplit=1, flags=re.I)[-1]
+             for key, action in entity.actions.items()}
+    counts = Counter(n.casefold() for n in names.values())
+    for key, action in entity.actions.items():
+        short = names[key]
+        if counts[short.casefold()] > 1:
+            prefix = action.get("variant", "")
+            if adventure_prefix and adventure_prefix in action["name"].casefold():
+                prefix = "Adv"
+            if prefix and not short.casefold().startswith(prefix.casefold() + "_"):
+                short = f"{prefix}_{short}"
+        action.setdefault("short_name", short)
+        if action.get("is_showcase"):
+            role = "showcase_transition"
+        elif key in loops:
+            role = "showcase_loop"
+        elif _AUX_ACTION.search(action["name"]):
+            role = "aux"
+        else:
+            role = "common"
+        action.setdefault("action_role", role)
+
+
 class GameAdapter(ABC):
     id: str = ""
     name: str = ""
     bridge_game_type: str = "Normal"
     executable_names: tuple[str, ...] = ()
+    scan_scope_deps: dict[str, tuple[str, ...]] = {}
+    preview_diffuse_slots: tuple[str, ...] = ()
+    preview_non_diffuse_patterns: tuple[str, ...] = ()
     preview_texture_slots: tuple[str, ...] = ()
     preview_material_properties: tuple[str, ...] = ()
     default_shader: str = "textured"  # "textured" | "toon"
@@ -27,11 +64,21 @@ class GameAdapter(ABC):
 
     @staticmethod
     def ordered_entries(catalog: dict) -> list[dict]:
-        return sorted(catalog.get("entries", ()), key=source_order)
+        entries = (e for e in catalog.get("entries", ()) if e.get("mesh_status") != "empty")
+        return sorted(entries, key=source_order)
 
     def preview_material_version(self, model: dict) -> int:
         """仅在材质清单格式变化时按需重建对应的模型预览。"""
         return 0
+
+    def preview_options(self, model: dict) -> dict:
+        return {
+            "material_version": self.preview_material_version(model),
+            "texture_slots": self.preview_texture_slots,
+            "material_properties": self.preview_material_properties,
+            "diffuse_slots": self.preview_diffuse_slots,
+            "non_diffuse_patterns": self.preview_non_diffuse_patterns,
+        }
 
     def entity_detail(self, entity: AssetEntity) -> dict:
         return entity.detail()
@@ -77,6 +124,20 @@ class GameAdapter(ABC):
             return defaults
         picked = [s for s in valid if s in set(scopes)]
         return picked or defaults
+
+    def scan_scopes_for(self, sections: list[str] | None) -> list[str]:
+        valid = [s.id for s in self.sections()]
+        selected = set(sections or valid)
+        pending = list(selected)
+        while pending:
+            for dep in self.scan_scope_deps.get(pending.pop(), ()):
+                if dep not in selected:
+                    selected.add(dep)
+                    pending.append(dep)
+        scopes = [s for s in valid if s in selected]
+        if not scopes:
+            raise ValueError("未指定有效的扫描栏目。")
+        return scopes
 
     def accept_scanned_entry(self, name: str, kind: str, scope: str) -> bool:
         return True

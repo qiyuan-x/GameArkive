@@ -9,11 +9,11 @@ internal sealed class ModelMeshIndex(SerializedFile file, Game game, CompiledAux
     private readonly Dictionary<long, ObjectInfo> objects = file.m_Objects.ToDictionary(x => x.m_PathID);
     private ObjectReader Reader(ObjectInfo info) => new(file.reader, file, info, game);
 
-    public (bool Direct, string[]? Keys) Inspect(ObjectInfo root)
+    public (string Status, string[]? Keys) Inspect(ObjectInfo root)
     {
         try
         {
-            bool direct = false;
+            bool confirmed = false, external = false;
             HashSet<string>? keys = null;
             var pending = new Stack<long>();
             var seen = new HashSet<long>();
@@ -27,12 +27,12 @@ internal sealed class ModelMeshIndex(SerializedFile file, Game game, CompiledAux
                     case ClassIDType.GameObject:
                         var go = new GameObject(Reader(obj));
                         bool renderer = false, separate = false;
-                        bool? filterMesh = null;
+                        PPtr<Mesh>? filterMesh = null;
                         foreach (var ptr in go.m_Components)
                         {
                             if (ptr.m_PathID == 0) continue;
                             // 跨文件组件或子树需要在加载依赖后才能判断，不能当作空壳。
-                            if (ptr.m_FileID != 0) { direct = true; continue; }
+                            if (ptr.m_FileID != 0) { external = true; continue; }
                             var component = objects[ptr.m_PathID];
                             switch ((ClassIDType)component.classID)
                             {
@@ -41,19 +41,18 @@ internal sealed class ModelMeshIndex(SerializedFile file, Game game, CompiledAux
                                     pending.Push(ptr.m_PathID);
                                     break;
                                 case ClassIDType.SkinnedMeshRenderer:
-                                    if (HasMesh(new SkinnedMeshRenderer(Reader(component)).m_Mesh)) direct = true;
-                                    else separate = true;
+                                    if (!InspectMesh(new SkinnedMeshRenderer(Reader(component)).m_Mesh)) separate = true;
                                     break;
                                 case ClassIDType.MeshRenderer:
                                     renderer = true;
                                     break;
                                 case ClassIDType.MeshFilter:
-                                    filterMesh = HasMesh(new MeshFilter(Reader(component)).m_Mesh);
+                                    filterMesh = new MeshFilter(Reader(component)).m_Mesh;
                                     break;
                             }
                         }
-                        if (renderer && filterMesh == true) direct = true;
-                        if (aux.Enabled && (separate || (renderer && filterMesh == false)))
+                        if (renderer && filterMesh != null && !InspectMesh(filterMesh)) separate = true;
+                        if (aux.Enabled && separate)
                         {
                             keys ??= new(StringComparer.OrdinalIgnoreCase);
                             var key = SeparateMeshKey(go);
@@ -66,33 +65,40 @@ internal sealed class ModelMeshIndex(SerializedFile file, Game game, CompiledAux
                     case ClassIDType.Transform:
                     case ClassIDType.RectTransform:
                         var transform = new Transform(Reader(obj));
-                        if (transform.m_GameObject.m_FileID != 0) direct = true;
+                        if (transform.m_GameObject.m_FileID != 0) external = true;
                         else pending.Push(transform.m_GameObject.m_PathID);
                         foreach (var child in transform.m_Children)
                         {
                             if (child.m_PathID == 0) continue;
-                            if (child.m_FileID != 0) direct = true;
+                            if (child.m_FileID != 0) external = true;
                             else pending.Push(child.m_PathID);
                         }
                         break;
                     default:
-                        return (true, null);
+                        return ("unknown", null);
                 }
-                if (direct && !aux.Enabled) break;
+                if (confirmed && !aux.Enabled) break;
             }
-            return (direct, keys is { Count: > 0 } ? keys.Order(StringComparer.Ordinal).ToArray() : null);
+            var meshKeys = keys is { Count: > 0 } ? keys.Order(StringComparer.Ordinal).ToArray() : null;
+            return (confirmed ? "confirmed" : external ? "external" : meshKeys != null ? "separate" : "empty", meshKeys);
+
+            bool InspectMesh(PPtr<Mesh>? mesh)
+            {
+                if (mesh == null || mesh.m_PathID == 0) return false;
+                if (mesh.m_FileID != 0) external = true;
+                else if (objects.TryGetValue(mesh.m_PathID, out var target) && (ClassIDType)target.classID == ClassIDType.Mesh)
+                    confirmed = true;
+                else return false;
+                return true;
+            }
         }
         catch (Exception ex) when (ex is IOException or KeyNotFoundException or ArgumentException
                                   or InvalidOperationException or IndexOutOfRangeException or OverflowException)
         {
             // 不支持的序列化布局保留至预览时解析，不因元数据探测失败误删整包。
-            return (true, null);
+            return ("unknown", null);
         }
     }
-
-    private bool HasMesh(PPtr<Mesh>? mesh) =>
-        mesh != null && mesh.m_PathID != 0 && (mesh.m_FileID != 0 ||
-            (objects.TryGetValue(mesh.m_PathID, out var target) && (ClassIDType)target.classID == ClassIDType.Mesh));
 
     // 分离网格优先使用组件记录的首个 .mesh 文件名。不同外观、敌人和 NPC 会共用同一套网格。
     private string? SeparateMeshKey(GameObject go)

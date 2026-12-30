@@ -15,13 +15,8 @@ internal static partial class ServeEngine
 {
     private static QuietErrorLogger? _logger;
 
-    private static readonly Regex DiffuseSlotRe = new(
-        @"(?:^|_)(?:main|base|albedo|diffuse|color|col|body|face|hair|eye|cloth|skin)(?:map|tex|texture)?$|_d$",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
     private static readonly Regex NonDiffuseNameRe = new(
-        @"MaterialIDValuesLUT|ValuesLUT|FaceMap|Face_?Expression|ExpressionMap|LightMap|Matcap|Stockings?|Ramp|" +
-        @"(?:_|^)(?:n|nm|nrm|normal|bump|m|mask|ilm|light|ao|spec|metallic|roughness|smooth|lut|sdf|shadow|" +
+        @"(?:_|^)(?:n|nm|nrm|normal|bump|m|mask|light|ao|spec|metallic|roughness|smooth|lut|sdf|shadow|" +
         @"emissive|emission|glow|fx|noise|detail|outline|metal|trans)(?:_|\d|$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
@@ -53,6 +48,7 @@ internal static partial class ServeEngine
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
             _logger.ResetRecent();
+            cabIndex.ResetDiagnostics();
             try
             {
                 using var doc = JsonDocument.Parse(line);
@@ -106,7 +102,8 @@ internal static partial class ServeEngine
             }
             catch (Exception ex)
             {
-                Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = ex.Message }));
+                var report = new ExportReport(cabIndex, null);
+                Console.WriteLine(JsonSerializer.Serialize(report.Failure(ex.Message)));
                 Console.Out.Flush();
             }
         }
@@ -144,10 +141,13 @@ internal static partial class ServeEngine
     private static object HandleExportFbx(JsonElement req, string gameRoot, Game game, CabMapLookup cabIndex)
     {
         var modelRel = req.GetProperty("model_source").GetString()!;
+        var modelCab = ReadOptionalString(req, "model_cab");
         var modelPath = Path.GetFullPath(Path.Combine(gameRoot, modelRel));
         var modelId = long.Parse(req.GetProperty("model_id").GetString()!, CultureInfo.InvariantCulture);
         var modelOffset = req.TryGetProperty("model_offset", out var mo) ? mo.GetInt64() : -1L;
 
+        var clipCab = ReadOptionalString(req, "clip_cab");
+        var baseCab = ReadOptionalString(req, "base_clip_cab");
         string? clipPath = null;
         long? clipId = null;
         long clipOffset = -1L;
@@ -177,10 +177,10 @@ internal static partial class ServeEngine
                 var idStr = item.TryGetProperty("id", out var iEl) ? iEl.GetString() : null;
                 if (string.IsNullOrWhiteSpace(srcRel) || string.IsNullOrWhiteSpace(idStr)) continue;
                 var fullSrc = Path.GetFullPath(Path.Combine(gameRoot, srcRel));
-                if (!File.Exists(fullSrc)) continue;
+                if (!File.Exists(fullSrc)) { cabIndex.RecordMissing(fullSrc); continue; }
                 var eid = long.Parse(idStr, CultureInfo.InvariantCulture);
                 var eoff = item.TryGetProperty("offset", out var oEl) ? oEl.GetInt64() : -1L;
-                extraClipRefs.Add(new ClipRef(fullSrc, eid, eoff));
+                extraClipRefs.Add(new ClipRef(fullSrc, eid, eoff, ReadOptionalString(item, "cab")));
             }
         }
 
@@ -197,7 +197,7 @@ internal static partial class ServeEngine
         var rebase = req.TryGetProperty("rebase", out var rb) && rb.GetBoolean();
         var rebaseBone = ReadOptionalString(req, "rebase_bone");
 
-        var auxOffsets = ReadAuxOffsets(req, gameRoot, animOnly && !includeShapes);
+        var auxOffsets = ReadAuxOffsets(req, gameRoot, animOnly && !includeShapes, cabIndex);
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         long tIndex = 0, tDeps = 0, tConvert = 0, tTex = 0, tFbx = 0;
@@ -209,14 +209,13 @@ internal static partial class ServeEngine
 
         // ==================== 阶段 1：轻量元数据依赖发现 ====================
         EmitProgress("读取模型…", 22);
-        var plan = DiscoverModel(game, cabIndex, modelPath, modelId, modelOffset, auxOffsets, animOnly,
-            clipPath, clipId, clipOffset, baseClipPath, baseClipId, baseClipOffset, extraClipRefs, includeShapes);
+        var plan = DiscoverModel(game, cabIndex, modelPath, modelId, modelOffset, auxOffsets, modelCab, animOnly,
+            clipPath, clipId, clipOffset, baseClipPath, baseClipId, baseClipOffset, extraClipRefs, includeShapes, clipCab, baseCab);
 
         // 上次预览已经解析出分离表情网格，直接随骨架加载，避免先做一次无网格的转换。
         if (includeShapes && req.TryGetProperty("known_shapes", out var known) && known.GetBoolean())
         {
-            foreach (var (fp, off) in auxOffsets) AddOffset(plan.Offsets, fp, off);
-            plan = plan with { AuxIncluded = true };
+            plan.IncludeAux(auxOffsets);
         }
 
         // ==================== 阶段 2：单次干净原生 LoadFiles + 导出 ====================
@@ -264,9 +263,8 @@ internal static partial class ServeEngine
         bool staticMesh = clipId == null && req.TryGetProperty("static_mesh", out var sm) && sm.GetBoolean();
 
         // 读取器只记录适配器请求的槽位，不解释材质用途，不阻塞首帧去解码数据图。
-        var textureSlots = ReadNames(req, "texture_slots");
-        var materialProperties = ReadNames(req, "material_properties");
-        var previewMaterials = new Dictionary<string, object>(StringComparer.Ordinal);
+        var diffuse = new DiffusePolicy(req);
+        var report = new ExportReport(cabIndex, plan.Truncation(req));
 
         ModelConverter ConvertSceneWithParallelTextures(
             AssetsManager curMgr,
@@ -277,10 +275,9 @@ internal static partial class ServeEngine
             bool skipMats,
             bool wantAllTextures,
             string targetDir,
-            int degreeOfParallelism,
-            out int writtenTextureCount)
+            int degreeOfParallelism)
         {
-            writtenTextureCount = 0;
+            report = new ExportReport(cabIndex, plan.Truncation(req));
             var mergedInputs = new List<AnimationClip>();
             if (curClip != null)
             {
@@ -289,6 +286,14 @@ internal static partial class ServeEngine
                 mergedInputs.AddRange(curExtraClips);
             }
             var clipList = mergedInputs.ToArray();
+            if (curMgr.Game.Type.IsSRGroup() && clipList.Any(c => !SrAnimationReader.EnsureAlignedSrAcl(c)))
+            {
+                report.AlignmentWarning = true;
+                throw new InvalidDataException("动画数据未能按 16 字节对齐，已停止解码。");
+            }
+            report.ExpectedBones = clipList
+                .SelectMany(c => c.m_ClipBindingConstant?.genericBindings ?? [])
+                .Where(b => b.typeID == ClassIDType.Transform).Select(b => b.path).Distinct().Count();
 
             if (skipMats)
             {
@@ -310,8 +315,8 @@ internal static partial class ServeEngine
             // 1) 提前收集模型子树使用的全部材质并备份 m_TexEnvs；
             //    在 ModelConverter 构造期间临时清空 m_TexEnvs，跳过其单线程同步 ConvertToStream 转图，
             //    同时完整保留原生 Mesh、Material 与 Submesh->Material 绑定。
-            var usedMats = CollectResolvedMaterials(curModel);
-            previewMaterials.Clear();
+            report.ReadMaterials(curModel, req);
+            var usedMats = report.Resolved;
             var savedTexEnvs = new List<(Material mat, List<KeyValuePair<string, UnityTexEnv>> envs)>(usedMats.Count);
             var matByName = new Dictionary<string, Material>(StringComparer.Ordinal);
             foreach (var mat in usedMats)
@@ -354,15 +359,13 @@ internal static partial class ServeEngine
             }
 
             // 2) 解析每个材质需要导出的贴图并重建 ImportedMaterial.Textures 绑定：
-            //    严格防止 LUT/Ramp/FaceMap/LightMap/Stockings 抢占漫反射槽，且每个材质最多绑定 1 张最优 BaseColor (Dest = 0)
+            //    每个材质最多绑定一张主色图，其他槽位由请求清单解释。
             var texturesToDecode = new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
             var usedTexNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var impMat in sc.MaterialList)
             {
                 if (string.IsNullOrEmpty(impMat.Name) || !matByName.TryGetValue(impMat.Name, out var unityMat)) continue;
-                var hints = PreviewMaterial(unityMat, materialProperties);
-                previewMaterials[impMat.Name] = hints;
                 var envs = unityMat.m_SavedProperties?.m_TexEnvs;
                 if (envs == null || envs.Count == 0) continue;
 
@@ -375,10 +378,10 @@ internal static partial class ServeEngine
                     var cleanName = SanitizeTextureFileName(tex2d.m_Name);
                     if (string.IsNullOrEmpty(cleanName)) continue;
                     var pngName = cleanName + ".png";
+                    if (!report.Textures.TryGetValue(pngName, out var selected) || !ReferenceEquals(selected, tex2d)) continue;
                     var slot = kv.Key ?? "";
 
-                    if (textureSlots.Contains(slot)) hints[slot] = pngName;
-                    int diffScore = ScoreDiffuseCandidate(slot, cleanName);
+                    int diffScore = diffuse.Score(slot, cleanName);
                     int auxDest = ResolveAuxTextureDest(slot, cleanName);
                     allCandidates.Add((slot, kv.Value, tex2d, pngName, diffScore, auxDest));
                 }
@@ -421,7 +424,7 @@ internal static partial class ServeEngine
                     {
                         if (i == bestIdx) continue;
                         var cand = allCandidates[i];
-                        if (!wantAllTextures && NonDiffuseNameRe.IsMatch(Path.GetFileNameWithoutExtension(cand.pngName)))
+                        if (!wantAllTextures && diffuse.Excluded(cand.slot, Path.GetFileNameWithoutExtension(cand.pngName)))
                             continue;
                         if (!seenInMat.Add(cand.pngName)) continue;
                         impMat.Textures.Add(new ImportedMaterialTexture
@@ -480,7 +483,6 @@ internal static partial class ServeEngine
                 using var ms = new MemoryStream(bytes, writable: false);
                 sc.TextureList.Add(new ImportedTexture(ms, name));
             }
-            writtenTextureCount = sc.TextureList.Count;
             return sc;
         }
 
@@ -496,22 +498,25 @@ internal static partial class ServeEngine
             tDeps = sw.ElapsedMilliseconds;
             EmitProgress(animOnly ? "加载动作…" : "加载模型…", 54);
 
-            var model = Find<GameObject>(finalMgr, modelPath, modelId)
+            var model = Find<GameObject>(finalMgr, modelPath, modelId, modelCab)
                 ?? throw new InvalidOperationException(WithLoggerHint("资源包中未找到选定模型。"));
             AnimationClip? clip = clipPath != null && clipId.HasValue
-                ? AnimationReader.TryFindOrReadClip(finalMgr, clipPath, clipId.Value)
+                ? AnimationReader.TryFindOrReadClip(finalMgr, clipPath, clipId.Value, clipCab)
                 : null;
             if (clipPath != null && clipId.HasValue && clip == null)
-                throw new InvalidOperationException(WithLoggerHint("资源包中未找到选定动作。"));
+            {
+                report.Binding = "no_tracks";
+                return report.Failure(WithLoggerHint("选定动作反序列化失败，请检查动画格式。"));
+            }
             AnimationClip? baseClip = baseClipPath != null && baseClipId.HasValue
-                ? AnimationReader.TryFindOrReadClip(finalMgr, baseClipPath, baseClipId.Value)
+                ? AnimationReader.TryFindOrReadClip(finalMgr, baseClipPath, baseClipId.Value, baseCab)
                 : null;
             List<AnimationClip> ResolveExtraClips(AssetsManager mgr)
             {
                 var list = new List<AnimationClip>();
                 foreach (var ec in extraClipRefs)
                 {
-                    var found = AnimationReader.TryFindOrReadClip(mgr, ec.SourcePath, ec.PathId);
+                    var found = AnimationReader.TryFindOrReadClip(mgr, ec.SourcePath, ec.PathId, ec.Cab);
                     if (found != null) list.Add(found);
                 }
                 return list;
@@ -519,11 +524,10 @@ internal static partial class ServeEngine
             var extraClips = ResolveExtraClips(finalMgr);
 
             ModelConverter? scene = null;
-            int exportedTextureCount = 0;
             Exception? lastErr = null;
             try
             {
-                scene = ConvertSceneWithParallelTextures(finalMgr, model, clip, baseClip, extraClips, animOnly, allTextures, outDir, maxDop, out exportedTextureCount);
+                scene = ConvertSceneWithParallelTextures(finalMgr, model, clip, baseClip, extraClips, animOnly, allTextures, outDir, maxDop);
             }
             catch (Exception ex)
             {
@@ -535,23 +539,23 @@ internal static partial class ServeEngine
             if ((!animOnly || includeShapes) && !plan.AuxIncluded && auxOffsets.Count > 0 && (scene == null || scene.MeshList.Count == 0 || IsLodOnlyScene(scene)))
             {
                 EmitProgress("加载模型…", 60);
-                foreach (var (fp, off) in auxOffsets) AddOffset(plan.Offsets, fp, off);
+                plan.IncludeAux(auxOffsets);
                 finalMgr.Clear();
                 finalMgr = plan.Load(game, cabIndex);
-                model = Find<GameObject>(finalMgr, modelPath, modelId)
+                model = Find<GameObject>(finalMgr, modelPath, modelId, modelCab)
                     ?? throw new InvalidOperationException(WithLoggerHint("资源包中未找到选定模型。"));
                 clip = clipPath != null && clipId.HasValue
-                    ? AnimationReader.TryFindOrReadClip(finalMgr, clipPath, clipId.Value)
+                    ? AnimationReader.TryFindOrReadClip(finalMgr, clipPath, clipId.Value, clipCab)
                     : null;
                 baseClip = baseClipPath != null && baseClipId.HasValue
-                    ? AnimationReader.TryFindOrReadClip(finalMgr, baseClipPath, baseClipId.Value)
+                    ? AnimationReader.TryFindOrReadClip(finalMgr, baseClipPath, baseClipId.Value, baseCab)
                     : null;
                 extraClips = ResolveExtraClips(finalMgr);
                 if (clipId.HasValue && clip == null)
                     throw new InvalidOperationException(WithLoggerHint("补全网格后未找到选定动作。"));
                 try
                 {
-                    scene = ConvertSceneWithParallelTextures(finalMgr, model, clip, baseClip, extraClips, animOnly, allTextures, outDir, maxDop, out exportedTextureCount);
+                    scene = ConvertSceneWithParallelTextures(finalMgr, model, clip, baseClip, extraClips, animOnly, allTextures, outDir, maxDop);
                     lastErr = null;
                 }
                 catch (Exception ex2)
@@ -562,17 +566,28 @@ internal static partial class ServeEngine
             }
 
             if (scene == null)
-                throw lastErr ?? new InvalidOperationException(WithLoggerHint("该模型条目没有可导出的网格，请切换其他外观。"));
+            {
+                if (clip != null) report.Binding = "no_tracks";
+                return report.Failure(lastErr?.Message ?? WithLoggerHint("该模型条目没有可导出的网格，请切换其他外观。"));
+            }
             tConvert = sw.ElapsedMilliseconds;
 
             if (!animOnly && scene.MeshList.Count > 0 && scene.MeshList.Any(m => !LodPathRe.IsMatch(m.Path ?? "")))
                 scene.MeshList.RemoveAll(m => LodPathRe.IsMatch(m.Path ?? ""));
 
             var tracks = scene.AnimationList.Sum(a => a.TrackList.Count);
-            if (!animOnly && scene.MeshList.Count == 0)
-                throw new InvalidOperationException(WithLoggerHint("该模型条目没有可导出的网格，请切换其他外观。"));
-            if (clip != null && tracks == 0)
-                throw new InvalidOperationException("所选动作没有可用骨骼轨道。");
+            report.Meshes = scene.MeshList.Count;
+            report.Skins = scene.MeshList.Count(m => m.BoneList?.Count > 0);
+            report.LodOnly = IsLodOnlyScene(scene);
+            report.Tracks = tracks;
+            report.ConvertedBones = scene.AnimationList.SelectMany(a => a.TrackList)
+                .Count(t => t.Rotations.Count + t.EulerRotations.Count + t.Translations.Count + t.Scalings.Count > 0);
+            report.Binding = clip == null ? "static" : baseClipId.HasValue && baseClip == null ? "missing_base_clip"
+                : tracks == 0 || (report.ExpectedBones > 0 && report.ConvertedBones == 0) ? "no_tracks" : "ok";
+            if (clip != null && (tracks == 0 || report.Binding == "no_tracks"))
+                return report.Failure("所选动作没有可用骨骼轨道。");
+            if (!animOnly && report.Meshes == 0)
+                return report.Failure("该模型条目没有可导出的网格，请切换其他外观。");
 
             if (animOnly)
             {
@@ -621,7 +636,10 @@ internal static partial class ServeEngine
             }
             tFbx = sw.ElapsedMilliseconds;
 
-            var lodOnly = IsLodOnlyScene(scene);
+            var writtenFiles = scene.TextureList.Select(t => t.Name)
+                .Where(n => IsValidPngFile(Path.Combine(outDir, n))).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var exportedTextureCount = writtenFiles.Count;
+            var lodOnly = report.LodOnly && report.Meshes > 0;
             var durationSec = clip?.m_MuscleClip != null
                 ? MathF.Max(0f, clip.m_MuscleClip.m_StopTime - clip.m_MuscleClip.m_StartTime)
                 : 0f;
@@ -634,11 +652,13 @@ internal static partial class ServeEngine
                 tracks,
                 duration = Math.Round(durationSec, 3),
                 textures = exportedTextureCount,
-                materials = previewMaterials,
+                materials = report.Materials,
+                status = report.Status(exportedTextureCount, allTextures),
+                diagnostics = report.Diagnostics(),
                 diffuse_files = scene.MaterialList
                     .Where(m => m.Textures != null)
                     .SelectMany(m => m.Textures)
-                    .Where(t => t.Dest == 0)
+                    .Where(t => t.Dest == 0 && writtenFiles.Contains(t.Name))
                     .Select(t => t.Name)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToArray(),
@@ -674,6 +694,7 @@ internal static partial class ServeEngine
     private static object HandleExportTexturesOnly(JsonElement req, string gameRoot, Game game, CabMapLookup cabIndex)
     {
         var modelRel = req.GetProperty("model_source").GetString()!;
+        var modelCab = ReadOptionalString(req, "model_cab");
         var modelPath = Path.GetFullPath(Path.Combine(gameRoot, modelRel));
         var modelId = long.Parse(req.GetProperty("model_id").GetString()!, CultureInfo.InvariantCulture);
         var modelOffset = req.TryGetProperty("model_offset", out var mo) ? mo.GetInt64() : -1L;
@@ -683,31 +704,20 @@ internal static partial class ServeEngine
             ? Math.Clamp(Environment.ProcessorCount / 4, 1, 4)
             : Math.Max(2, Environment.ProcessorCount);
 
-        var auxOffsets = ReadAuxOffsets(req, gameRoot, false);
+        var auxOffsets = ReadAuxOffsets(req, gameRoot, false, cabIndex);
         cabIndex.EnsureLoaded();
         Directory.CreateDirectory(outDir);
 
-        var plan = DiscoverModel(game, cabIndex, modelPath, modelId, modelOffset, auxOffsets);
+        var plan = DiscoverModel(game, cabIndex, modelPath, modelId, modelOffset, auxOffsets, modelCab);
         var finalMgr = plan.Load(game, cabIndex);
         try
         {
-            var model = Find<GameObject>(finalMgr, modelPath, modelId)
+            var model = Find<GameObject>(finalMgr, modelPath, modelId, modelCab)
                 ?? throw new InvalidOperationException(WithLoggerHint("资源包中未找到选定模型。"));
 
-            var usedMats = CollectResolvedMaterials(model);
-            var allTextures = new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
-            foreach (var mat in usedMats)
-            {
-                var envs = mat.m_SavedProperties?.m_TexEnvs;
-                if (envs == null) continue;
-                foreach (var kv in envs)
-                {
-                    if (!kv.Value.m_Texture.TryGet(out var texObj) || texObj is not Texture2D tex2d) continue;
-                    var cleanName = SanitizeTextureFileName(tex2d.m_Name);
-                    if (string.IsNullOrEmpty(cleanName)) continue;
-                    allTextures.TryAdd(cleanName + ".png", tex2d);
-                }
-            }
+            var report = new ExportReport(cabIndex, plan.Truncation(req));
+            report.ReadMaterials(model, req);
+            var allTextures = report.Textures;
 
             int skipped = 0;
             int decoded = 0;
@@ -761,6 +771,9 @@ internal static partial class ServeEngine
             return new
             {
                 ok = true,
+                status = report.Status(skipped + decoded, true),
+                diagnostics = report.Diagnostics(),
+                materials = report.Materials,
                 total = allTextures.Count,
                 files = allTextures.Keys.Order(StringComparer.OrdinalIgnoreCase).ToArray(),
                 decoded,
@@ -782,6 +795,7 @@ internal static partial class ServeEngine
         var pathId = long.Parse(req.GetProperty("path_id").GetString()!, CultureInfo.InvariantCulture);
         var offset = req.TryGetProperty("offset", out var offEl) ? offEl.GetInt64() : -1L;
         var outputPng = Path.GetFullPath(req.GetProperty("output").GetString()!);
+        var cab = ReadOptionalString(req, "cab");
 
         Directory.CreateDirectory(Path.GetDirectoryName(outputPng)!);
 
@@ -790,12 +804,13 @@ internal static partial class ServeEngine
             : cabIndex.LoadCleanWholeFiles(game, fullPath);
         try
         {
-            var obj = FindObject(mgr, fullPath, pathId);
+            var obj = Find<AnimeStudio.Object>(mgr, fullPath, pathId, cab);
             if (obj == null && offset >= 0)
             {
+                offset = -1;
                 mgr.Clear();
                 mgr = cabIndex.LoadCleanWholeFiles(game, fullPath);
-                obj = FindObject(mgr, fullPath, pathId);
+                obj = Find<AnimeStudio.Object>(mgr, fullPath, pathId, cab);
             }
 
             if (obj is Texture2D tex)
@@ -804,27 +819,67 @@ internal static partial class ServeEngine
                 using var data = image.Encode(SKEncodedImageFormat.Png, 100);
                 using var fs = File.Create(outputPng);
                 data.SaveTo(fs);
-                return new { ok = true, width = image.Width, height = image.Height };
+                return new { ok = true, width = image.Width, height = image.Height, stale_index_sources = cabIndex.StaleIndexSources };
             }
 
             if (obj is Sprite sprite)
             {
-                var texCab = ExternalCab(sprite.assetsFile, sprite.m_RD.texture);
-                if (!string.IsNullOrEmpty(texCab) && cabIndex.TryResolveCab(texCab, out var recs))
+                var offsets = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
+                if (offset >= 0) AddOffset(offsets, fullPath, offset);
+                bool Include<T>(SerializedFile owner, PPtr<T>? ptr) where T : AnimeStudio.Object
                 {
-                    var pair = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
-                    if (offset >= 0) AddOffset(pair, fullPath, offset);
-                    AddOffset(pair, recs[0].fullPath, recs[0].offset);
+                    if (ptr == null || ptr.m_PathID == 0 || ptr.TryGet(out _)) return false;
+                    var external = ExternalCab(owner, ptr);
+                    if (external.Length == 0 || !cabIndex.TryResolveObject(game, external, ptr.m_PathID, typeof(T), out var loc))
+                        return false;
+                    AddOffset(offsets, loc.fullPath, loc.offset);
+                    return true;
+                }
+                Sprite Reload()
+                {
                     mgr.Clear();
-                    mgr = cabIndex.LoadCleanOffsets(game, pair);
-                    sprite = FindObject(mgr, fullPath, pathId) as Sprite
+                    mgr = cabIndex.LoadCleanOffsets(game, offsets, offset < 0 ? [fullPath] : null);
+                    return Find<Sprite>(mgr, fullPath, pathId, cab)
                         ?? throw new InvalidOperationException("重载图集后未找到指定的 2D 图片资源。");
                 }
-                using var image = sprite.GetImage() ?? throw new InvalidOperationException("图标解码失败。");
+
+                bool reload = Include(sprite.assetsFile, sprite.m_SpriteAtlas);
+                reload |= Include(sprite.assetsFile, sprite.m_RD?.texture);
+                reload |= Include(sprite.assetsFile, sprite.m_RD?.alphaTexture);
+                if (reload) sprite = Reload();
+                if (sprite.m_SpriteAtlas != null && sprite.m_SpriteAtlas.TryGet(out var atlas) &&
+                    atlas.m_RenderDataMap.TryGetValue(sprite.m_RenderDataKey, out var entry))
+                {
+                    reload = Include(atlas.assetsFile, entry.texture);
+                    reload |= Include(atlas.assetsFile, entry.alphaTexture);
+                    if (reload) sprite = Reload();
+                }
+
+                SKBitmap? DecodeSprite()
+                {
+                    if (sprite.m_SpriteAtlas != null && sprite.m_SpriteAtlas.TryGet(out var owner) &&
+                        owner.m_RenderDataMap.TryGetValue(sprite.m_RenderDataKey, out var renderData) &&
+                        renderData.texture.TryGet(out _))
+                    {
+                        try
+                        {
+                            var decoded = sprite.GetImage();
+                            if (decoded != null) return decoded;
+                        }
+                        catch (Exception) when (sprite.m_RD?.texture != null) { }
+                    }
+                    // 仅在原 Sprite 自身有可解析贴图时回退，仍按它自己的矩形裁剪。
+                    if (sprite.m_RD?.texture == null || !sprite.m_RD.texture.TryGet(out _)) return null;
+                    var saved = sprite.m_SpriteAtlas;
+                    sprite.m_SpriteAtlas = new PPtr<SpriteAtlas>(0, 0, sprite.assetsFile);
+                    try { return sprite.GetImage(); }
+                    finally { sprite.m_SpriteAtlas = saved; }
+                }
+                using var image = DecodeSprite() ?? throw new InvalidOperationException("图标或图集贴图解码失败。");
                 using var data = image.Encode(SKEncodedImageFormat.Png, 100);
                 using var fs = File.Create(outputPng);
                 data.SaveTo(fs);
-                return new { ok = true, width = image.Width, height = image.Height };
+                return new { ok = true, width = image.Width, height = image.Height, stale_index_sources = cabIndex.StaleIndexSources };
             }
 
             throw new InvalidOperationException(WithLoggerHint("未找到指定的 2D 图片资源。"));
@@ -848,45 +903,131 @@ internal static partial class ServeEngine
         return names.ToArray();
     }
 
-    private static List<Material> CollectResolvedMaterials(GameObject root)
+    private sealed class ExportReport(CabMapLookup index, string? truncated)
     {
-        var mats = new List<Material>();
-        var seenMat = new HashSet<Material>();
-        foreach (var renderer in ModelRenderers(root))
-        {
-            foreach (var mp in renderer.m_Materials)
-                if (mp != null && mp.TryGet(out var mat) && mat != null && seenMat.Add(mat))
-                    mats.Add(mat);
-        }
-        return mats;
-    }
+        public int Meshes, Skins, Tracks, Unresolved, ExpectedBones, ConvertedBones;
+        public bool LodOnly, AlignmentWarning;
+        public string Binding = "static";
+        public readonly Dictionary<string, object> Materials = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, Texture2D> Textures = new(StringComparer.OrdinalIgnoreCase);
+        public readonly HashSet<Material> Resolved = [];
 
-    private static List<Renderer> ModelRenderers(GameObject root)
-    {
-        var renderers = new List<Renderer>();
-        var visited = new HashSet<GameObject>();
-
-        void Walk(GameObject go)
+        public object Failure(string error) => new
         {
-            if (!visited.Add(go)) return;
-            foreach (var comp in go.m_Components)
+            ok = false, error, status = Status(0, false), diagnostics = Diagnostics(),
+        };
+
+        public object Status(int written, bool full) => new
+        {
+            geometry = Meshes == 0 ? "empty" : LodOnly ? "lod_only" : "ok",
+            binding = Binding,
+            material = Unresolved > 0 || truncated != null
+                ? Resolved.Count > 0 ? "partial" : "unresolved"
+                : Resolved.Count > 0 ? "ok" : "none",
+            texture = written == 0 ? Textures.Count > 0 || Unresolved > 0 ? "missing" : "none"
+                : Unresolved > 0 || truncated != null ? "partial"
+                : written == Textures.Count ? "complete" : full ? "partial" : "base_only",
+        };
+
+        public object Diagnostics() => new
+        {
+            meshes = Meshes, skins = Skins, tracks = Tracks, materials = Resolved.Count,
+            unresolved_refs = Unresolved, missing_sources = index.MissingSources.Count,
+            stale_index_sources = index.StaleIndexSources,
+            dependency_truncated = truncated, alignment_warning = AlignmentWarning,
+            input_bone_paths = ExpectedBones, exported_bone_tracks = ConvertedBones,
+            track_warning = ExpectedBones > 0 && ConvertedBones == 0 ? "no_bone_tracks" :
+                ConvertedBones < ExpectedBones ? "partial_coverage" : null,
+        };
+
+        public void ReadMaterials(GameObject root, JsonElement request)
+        {
+            LodOnly = true;
+            foreach (var renderer in ModelRenderers(root, this))
             {
-                if (!comp.TryGet(out var obj)) continue;
-                if (obj is Transform tr)
+                renderer.m_GameObject.TryGet(out var owner);
+                var mesh = renderer is SkinnedMeshRenderer skin ? skin.m_Mesh : owner?.m_MeshFilter?.m_Mesh;
+                if (mesh != null && mesh.TryGet(out _))
                 {
-                    foreach (var ch in tr.m_Children)
-                        if (ch.TryGet(out Transform ctr) && ctr.m_GameObject.TryGet(out var cgo) && cgo != null)
-                            Walk(cgo);
+                    Meshes++;
+                    if (renderer is SkinnedMeshRenderer { m_Bones.Count: > 0 }) Skins++;
+                    LodOnly &= LodPathRe.IsMatch(owner?.m_Name ?? "");
                 }
-                else if (obj is SkinnedMeshRenderer or MeshRenderer)
+                foreach (var ptr in renderer.m_Materials)
                 {
-                    renderers.Add((Renderer)obj);
+                    if (ptr == null || ptr.m_PathID == 0) continue;
+                    if (ptr.TryGet(out var mat)) Resolved.Add(mat);
+                    else Unresolved++;
                 }
             }
+            var slots = ReadNames(request, "texture_slots");
+            var properties = ReadNames(request, "material_properties");
+            foreach (var mat in Resolved)
+            {
+                var hints = PreviewMaterial(mat, properties);
+                var bindings = new Dictionary<string, object>();
+                hints["_slots"] = bindings;
+                int missing = mat.m_Shader is { m_PathID: not 0 } && !mat.m_Shader.TryGet(out _) ? 1 : 0;
+                if (mat.m_SavedProperties?.m_TexEnvs != null)
+                {
+                    foreach (var (slot, env) in mat.m_SavedProperties.m_TexEnvs)
+                    {
+                        if (env.m_Texture == null || env.m_Texture.m_PathID == 0) continue;
+                        if (!env.m_Texture.TryGet(out var obj) || obj is not Texture2D tex) { missing++; continue; }
+                        var name = SanitizeTextureFileName(tex.m_Name);
+                        if (name.Length == 0) { missing++; continue; }
+                        var file = name + ".png";
+                        if (!Textures.TryAdd(file, tex) && !ReferenceEquals(Textures[file], tex))
+                        {
+                            // 同名而不同物理对象不能冒充同一份已解析贴图。
+                            missing++;
+                            continue;
+                        }
+                        if (!slots.Contains(slot)) continue;
+                        hints[slot] = file;
+                        bindings[slot] = new
+                        {
+                            file,
+                            scale = new[] { env.m_Scale.X, env.m_Scale.Y },
+                            offset = new[] { env.m_Offset.X, env.m_Offset.Y },
+                        };
+                    }
+                }
+                hints["unresolved_refs"] = missing;
+                Unresolved += missing;
+                if (!string.IsNullOrEmpty(mat.m_Name)) Materials.TryAdd(mat.m_Name, hints);
+            }
         }
+    }
 
-        Walk(root);
-        return renderers;
+    private static IEnumerable<Renderer> ModelRenderers(GameObject root, ExportReport? report = null)
+    {
+        var visited = new HashSet<GameObject>();
+        var pending = new Stack<GameObject>();
+        pending.Push(root);
+        while (pending.TryPop(out var go))
+        {
+            if (!visited.Add(go)) continue;
+            foreach (var comp in go.m_Components)
+            {
+                if (!comp.TryGet(out var obj))
+                {
+                    if (report != null && comp.m_FileID > 0 && comp.m_PathID != 0) report.Unresolved++;
+                    continue;
+                }
+                if (obj is Transform transform)
+                {
+                    foreach (var child in transform.m_Children)
+                    {
+                        if (child.TryGet(out Transform tr) && tr.m_GameObject.TryGet(out var childGo))
+                            pending.Push(childGo);
+                        else if (report != null && child.m_PathID != 0) report.Unresolved++;
+                    }
+                }
+                else if (obj is SkinnedMeshRenderer or MeshRenderer)
+                    yield return (Renderer)obj;
+            }
+        }
     }
 
     private static bool IsValidPng(byte[]? bytes)
@@ -938,13 +1079,15 @@ internal static partial class ServeEngine
     private static Dictionary<string, object> PreviewMaterial(Material material, HashSet<string> extra)
     {
         var result = new Dictionary<string, object>();
+        result["shader"] = material.m_Shader != null && material.m_Shader.TryGet(out var shader)
+            ? shader.m_ParsedForm?.m_Name ?? shader.m_Name ?? "" : "";
         var props = material.m_SavedProperties;
         if (props?.m_Floats != null)
         {
             foreach (var (key, value) in props.m_Floats)
             {
                 if (!extra.Contains(key) && key is not ("_Cull" or "_CullMode" or "_AlphaClip" or "_Cutoff" or "_UseAlpha" or "_Surface"
-                    or "_SrcBlend" or "_DstBlend" or "_ZWrite" or "_SpecIntensity"))
+                    or "_SrcBlend" or "_DstBlend" or "_ZWrite"))
                     continue;
                 if (float.IsFinite(value)) result[key] = value;
             }
@@ -953,7 +1096,7 @@ internal static partial class ServeEngine
         {
             foreach (var (key, color) in props.m_Colors)
             {
-                if (!extra.Contains(key) && key is not ("_ShadowColor" or "_EyeShadowColor")) continue;
+                if (!extra.Contains(key)) continue;
                 float[] rgba = { color.R, color.G, color.B, color.A };
                 if (rgba.All(float.IsFinite)) result[key] = rgba;
             }
@@ -961,34 +1104,27 @@ internal static partial class ServeEngine
         return result;
     }
 
-    private static int ScoreDiffuseCandidate(string slot, string cleanName)
+    private sealed class DiffusePolicy(JsonElement request)
     {
-        bool isMainTex = string.Equals(slot, "_MainTex", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(slot, "_BaseMap", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(slot, "_AlbedoMap", StringComparison.OrdinalIgnoreCase);
-        bool isDiffuseName = DiffuseNameRe.IsMatch(cleanName);
-        // 只有主色槽与文件后缀都明确时才放行部件名中的 Mask（如 Lucy_Body_Mask1_D）。
-        if (isMainTex && isDiffuseName) return 100;
-        if (NonDiffuseNameRe.IsMatch(cleanName))
-            return 0;
-        if (slot.Contains("Normal", StringComparison.OrdinalIgnoreCase)
-            || slot.Contains("Bump", StringComparison.OrdinalIgnoreCase)
-            || slot.Contains("LightMap", StringComparison.OrdinalIgnoreCase)
-            || slot.Contains("Ramp", StringComparison.OrdinalIgnoreCase)
-            || slot.Contains("LUT", StringComparison.OrdinalIgnoreCase)
-            || slot.Contains("Mask", StringComparison.OrdinalIgnoreCase)
-            || slot.Contains("Matcap", StringComparison.OrdinalIgnoreCase)
-            || slot.Contains("Stocking", StringComparison.OrdinalIgnoreCase)
-            || slot.Contains("Expression", StringComparison.OrdinalIgnoreCase))
-            return 0;
+        private readonly HashSet<string> slots = ReadNames(request, "diffuse_slots");
+        private readonly Regex[] exclusions = ReadNames(request, "non_diffuse_patterns")
+            .Select(p => new Regex(p, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+                TimeSpan.FromMilliseconds(100))).ToArray();
 
-        bool isDiffuseSlot = DiffuseSlotRe.IsMatch(slot);
+        public bool Excluded(string slot, string name) =>
+            exclusions.Any(re => re.IsMatch(slot) || re.IsMatch(name)) ||
+            NonDiffuseNameRe.IsMatch(name) || Regex.IsMatch(slot, "Normal|Bump|Mask|Specular", RegexOptions.IgnoreCase);
 
-        if (isMainTex) return 90;
-        if (isDiffuseSlot && isDiffuseName) return 80;
-        if (isDiffuseName) return 70;
-        if (isDiffuseSlot) return 40;
-        return 0;
+        public int Score(string slot, string name)
+        {
+            bool main = slot is "_MainTex" or "_BaseMap" or "_AlbedoMap";
+            bool color = DiffuseNameRe.IsMatch(name);
+            if (slots.Contains(slot)) return color ? 120 : 110;
+            if (main && color) return 100;
+            if (Excluded(slot, name)) return 0;
+            if (main) return 90;
+            return color ? 70 : 0;
+        }
     }
 
     private static int ResolveAuxTextureDest(string slot, string cleanName)
@@ -1018,25 +1154,9 @@ internal static partial class ServeEngine
         return pptr.m_FileID - 1 < exts.Count ? exts[pptr.m_FileID - 1].fileName : "";
     }
 
-    private static AnimeStudio.Object? FindObject(AssetsManager mgr, string fullPath, long pathId)
-    {
-        var candidates = mgr.assetsFileList.SelectMany(f => f.Objects).Where(o => o.m_PathID == pathId).ToList();
-        var exact = candidates.Where(o =>
-            string.Equals(o.assetsFile.originalPath, fullPath, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(o.assetsFile.fullName, fullPath, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (exact.Count >= 1) return exact[0];
-        return candidates.Count >= 1 ? candidates[0] : null;
-    }
-
-    private static T? Find<T>(AssetsManager mgr, string path, long id) where T : AnimeStudio.Object
-    {
-        var candidates = mgr.assetsFileList.SelectMany(f => f.Objects).OfType<T>().Where(o => o.m_PathID == id).ToList();
-        var exact = candidates.Where(o =>
-            string.Equals(o.assetsFile.originalPath, path, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(o.assetsFile.fullName, path, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (exact.Count >= 1) return exact[0];
-        return candidates.Count >= 1 ? candidates[0] : null;
-    }
+    private static T? Find<T>(AssetsManager mgr, string path, long id, string? cab) where T : AnimeStudio.Object =>
+        mgr.assetsFileList.Where(f => CabMapLookup.Matches(f, path, cab))
+            .SelectMany(f => f.Objects).OfType<T>().FirstOrDefault(o => o.m_PathID == id);
 
     private static bool RebaseRootBone(ModelConverter scene, string boneName)
     {

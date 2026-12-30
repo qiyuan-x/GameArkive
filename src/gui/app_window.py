@@ -348,6 +348,7 @@ class Api:
         item["thumb_ready"] = info["ready"]
         item["thumb_stale"] = info["stale"]
         item["thumb_has_textures"] = info["has_textures"]
+        item["thumb_degraded"] = info.get("degraded", False)
         return item
 
     def _with_thumbs(self, items):
@@ -399,12 +400,13 @@ class Api:
         )
         token, fbx_url = self._site.register(fbx_file)
         tex_items = [{**tex, "url": self._site.texture_url(token, tex["name"])} for tex in textures]
-        complete, pending = self._library.bridge.full_textures_state(fbx_file.parent)
-        error = self._library.bridge.texture_error(fbx_file.parent)
         manifest = self._library.bridge.texture_manifest(fbx_file) or {}
+        complete, pending = self._library.bridge.full_textures_state(
+            fbx_file.parent, manifest.get("revision", ""), manifest.get("material_version", 0))
+        error = self._library.bridge.texture_error(fbx_file.parent)
         return {
             "url": fbx_url,
-            "materials": manifest.get("materials", {}),
+            **self._library.bridge.extraction_info(fbx_file),
             "action": action_name,
             "textures": tex_items,
             "has_textures": len(tex_items) > 0,
@@ -416,13 +418,14 @@ class Api:
     def model_textures(self, entity_id, model_id=None):
         fbx_file, textures, complete, pending = self._library.model_textures(entity_id, model_id)
         if fbx_file is None:
-            return {"textures": [], "complete": complete, "pending": pending}
+            return {"textures": [], "complete": complete, "pending": pending, "status": {}, "diagnostics": {}}
         token, _ = self._site.register(fbx_file)
         tex_items = [{**tex, "url": self._site.texture_url(token, tex["name"])} for tex in textures]
         return {
             "textures": tex_items,
             "complete": complete,
             "pending": pending,
+            **self._library.bridge.extraction_info(fbx_file),
             "error": self._library.bridge.texture_error(fbx_file.parent),
         }
 
@@ -434,7 +437,7 @@ class Api:
             include_expressions=bool(include_expressions),
         )
         _, url = self._site.register(file)
-        return {"url": url, "action": action_name}
+        return {"url": url, "action": action_name, **self._library.bridge.extraction_info(file)}
 
     def preview_companion_idle(self, entity_id, model_id, companion_code, background=False, match_action_name=""):
         res = self._library.preview_companion_idle(
@@ -457,13 +460,14 @@ class Api:
     def preview_progress(self):
         return self._library.bridge.preview_progress
 
-    def save_thumb(self, entity_id, data_url, has_textures=True):
-        info = self._library.save_3d_thumb(entity_id, data_url, has_textures=bool(has_textures))
+    def save_thumb(self, entity_id, data_url, has_textures=True, degraded=False):
+        info = self._library.save_3d_thumb(entity_id, data_url, has_textures=bool(has_textures), degraded=bool(degraded))
         return {
             "url": self._site.register_image(info["path"], info["updated_at"]),
             "ready": info["ready"],
             "stale": info["stale"],
             "has_textures": info["has_textures"],
+            "degraded": info.get("degraded", False),
             "updated_at": info["updated_at"],
         }
 

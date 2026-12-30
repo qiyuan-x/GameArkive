@@ -68,7 +68,7 @@ export function syncBatchRefreshButton() {
   b.hidden = !show;
   if (!show) return;
 
-  const completed = items.filter(it => Boolean(it.thumb_ready)).length;
+  const completed = items.filter(it => Boolean(it.thumb_ready || it.thumb_degraded)).length;
   const missing = Math.max(0, items.length - completed);
   const st = thumbRefresher.batchState;
   if (st.running && st.sectionId === sec.id) {
@@ -111,7 +111,7 @@ export function initBrowser(cbs) {
     const items = state.items || [];
     const sec = currentSection();
     if (!items.length || !sec) return;
-    const missing = items.filter(it => !it.thumb_ready);
+    const missing = items.filter(it => !it.thumb_ready && !it.thumb_degraded);
     const onlyMissing = missing.length > 0;
     const targets = onlyMissing ? missing : items;
     const res = await thumbRefresher.refreshBatch(targets, {
@@ -198,7 +198,7 @@ export function patchCardThumbDom(entityId, itemPatch, status = 'idle') {
 
 async function triggerSingleRefresh(item) {
   if (thumbRefresher.isRefreshing(item.id)) return;
-  const ok = await thumbRefresher.refreshItem(item);
+  const ok = await thumbRefresher.refreshItem(item, true);
   if (ok) notice(`已更新「${item.name}」的封面`);
   else notice(`「${item.name}」封面更新失败`, { error: true });
 }
@@ -571,7 +571,7 @@ export function drawBrowser() {
 
   const visible = state.items.filter(item => {
     if (!query) return true;
-    return [item.name, item.english_name, item.full_name, item.code, item.native_name, ...(item.model_names || []), ...(item.variants || [])]
+    return [item.name, item.english_name, item.full_name, item.code, item.native_name, ...(item.search_aliases || []), ...(item.model_names || []), ...(item.variants || [])]
       .join(' ')
       .toLowerCase()
       .includes(query);

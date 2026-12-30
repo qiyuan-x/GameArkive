@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -18,6 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from weakref import WeakValueDictionary
 
+from .fs_utils import is_reparse  # 保留旧导入路径
 from .bridge_daemon import BridgeDaemon, _BRIDGE_JOB
 from .contracts import IMAGE_EXT, read_json, scoped, stable_id, stamp, write_json
 
@@ -25,6 +25,7 @@ from .contracts import IMAGE_EXT, read_json, scoped, stable_id, stamp, write_jso
 PROGRESS_RE = re.compile(rb"^PROGRESS\s+(\d+)/(\d+)\s+(\d+)")
 PHASE_RE = re.compile(rb"^PHASE\s+(\S+)")
 PREVIEW_CACHE_SCHEMA = "v4"
+SCAN_SCHEMA = 2
 MESH_SCHEMA = 1
 TEXTURE_LABELS = {
     "basecolor": "BaseColor", "normal": "法线", "normal_light": "法线/光照",
@@ -40,11 +41,6 @@ def _recent_rate(samples: deque, now: float, done: int) -> float:
         samples.popleft()
     start, count = samples[0]
     return round((done - count) / (now - start), 1) if now > start else 0.0
-
-
-def is_reparse(path: Path) -> bool:
-    info = path.lstat()
-    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT) or path.is_symlink()
 
 
 def _dir_bytes(path: Path) -> int:
@@ -81,7 +77,7 @@ class BridgeClient:
         self._inflight_lock = threading.Lock()
         self._folder_locks = WeakValueDictionary()
         self._tex_cond = threading.Condition(threading.Lock())
-        self._tex_queue: deque[tuple[str, dict, dict, tuple]] = deque()
+        self._tex_queue: deque[tuple[str, dict, dict, tuple, dict]] = deque()
         self._tex_queued_keys: set[str] = set()
         self._tex_active_key: str | None = None
         self._tex_errors: dict[str, str] = {}
@@ -147,20 +143,45 @@ class BridgeClient:
         with self._tex_cond:
             return self._tex_errors.get(str(folder.resolve()), "")
 
-    def ensure_full_textures(self, catalog: dict, model: dict, aux_cabs: tuple = ()) -> None:
+    @staticmethod
+    def texture_terminal(folder: Path, revision=None, material_version=None) -> dict:
+        try:
+            record = read_json(folder / ".full_textures")
+            files = record["files"]
+            if (record["status"] not in ("complete", "degraded", "unresolved")
+                    or revision is not None and record["revision"] != revision
+                    or material_version is not None and record["material_version"] != material_version
+                    or not isinstance(files, list) or (not files and record["status"] == "complete")
+                    or not all(scoped(folder, name).is_file() for name in files)):
+                return {}
+            return record
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
+
+    @staticmethod
+    def _save_terminal(folder: Path, revision: str, version: int, result: dict, files: list) -> None:
+        status = result.get("status") or {}
+        counts = result.get("diagnostics") or {}
+        if (counts.get("unresolved_refs") or counts.get("dependency_truncated")
+                or status.get("material") in ("partial", "unresolved")):
+            state = "unresolved"
+        elif (not files or not counts.get("materials") or status.get("material") != "ok"
+              or status.get("texture") != "complete"):
+            state = "degraded"
+        else:
+            state = "complete"
+        temp = folder / ".full_textures.part"
+        try:
+            write_json(temp, {"status": state, "revision": revision, "material_version": version,
+                              "files": files, "extraction": status, "diagnostics": counts})
+            temp.replace(folder / ".full_textures")
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def ensure_full_textures(self, catalog: dict, model: dict, aux_cabs: tuple = (), **options) -> None:
         folder = self.model_cache_folder(catalog, model)
         key = str(folder.resolve())
-        marker = folder / ".full_textures"
-        # 旧版仅记数量，无法判断哪张图缺失。首次导出全部时让读取器核对并补齐。
-        if marker.is_file():
-            try:
-                files = read_json(marker)["files"]
-                if all(scoped(folder, name).is_file() for name in files):
-                    return
-            except (OSError, ValueError, TypeError, KeyError):
-                pass
-            marker.unlink(missing_ok=True)
-        self.enqueue_full_textures(catalog, model, aux_cabs)
+        self.enqueue_full_textures(catalog, model, aux_cabs, **options)
         with self._tex_cond:
             # 导出当前模型优先于其他尚未开始的后台补图。
             for job in self._tex_queue:
@@ -169,28 +190,22 @@ class BridgeClient:
                     self._tex_queue.appendleft(job)
                     break
             self._tex_cond.wait_for(lambda: key not in self._tex_queued_keys and key != self._tex_active_key)
-            if not marker.is_file():
+            if not self.texture_terminal(folder, catalog.get("revision", ""), options.get("material_version", 0)):
                 raise RuntimeError(self._tex_errors.get(key, "贴图补全未完成，请重试。"))
 
-    def full_textures_state(self, folder: Path) -> tuple[bool, bool]:
-        """返回 (是否已完整缓存全部通道贴图, 是否正在排队或后台补全中)。"""
+    def full_textures_state(self, folder: Path, revision=None, material_version=None) -> tuple[bool, bool]:
         key = str(folder.resolve())
+        terminal = self.texture_terminal(folder, revision, material_version)
         with self._tex_cond:
-            complete = (folder / ".full_textures").is_file()
-            pending = (not complete) and (key in self._tex_queued_keys or self._tex_active_key == key)
-        return complete, pending
+            pending = not terminal and (key in self._tex_queued_keys or self._tex_active_key == key)
+        return terminal.get("status") == "complete", pending
 
-    def enqueue_full_textures(self, catalog: dict, model: dict, aux_cabs: tuple = ()) -> bool:
-        """
-        将模型全部通道贴图补全任务加入低占用后台队列（断点续传）：
-        - 若缓存目录已有 .full_textures 标记，直接跳过；
-        - 即使前端 1 秒后关闭查看器，后台线程仍会继续把剩余贴图补齐并写入缓存；
-        - 若中途直接强关应用，已写完的贴图保留有效，下次打开时因缺少 .full_textures 会自动续解剩余贴图。
-        """
+    def enqueue_full_textures(self, catalog: dict, model: dict, aux_cabs: tuple = (), **options) -> bool:
+        """完整和降级终态都不重复入队；解码或写盘失败不写终态。"""
         if not catalog or not model or model.get("source") not in catalog.get("files", {}):
             return False
         folder = self.model_cache_folder(catalog, model)
-        if (folder / ".full_textures").is_file():
+        if self.texture_terminal(folder, catalog.get("revision", ""), options.get("material_version", 0)):
             return False
         key = str(folder.resolve())
         with self._tex_cond:
@@ -200,7 +215,7 @@ class BridgeClient:
                 return True
             self._tex_errors.pop(key, None)
             self._tex_queued_keys.add(key)
-            self._tex_queue.append((key, catalog, model, tuple(aux_cabs or ())))
+            self._tex_queue.append((key, catalog, model, tuple(aux_cabs or ()), options))
             if self._tex_worker is None or not self._tex_worker.is_alive():
                 self._tex_worker = threading.Thread(target=self._tex_worker_loop, name="bg-textures", daemon=True)
                 self._tex_worker.start()
@@ -215,11 +230,11 @@ class BridgeClient:
                 if self._tex_stop:
                     self._tex_active_key = None
                     return
-                key, catalog, model, aux_cabs = self._tex_queue.popleft()
+                key, catalog, model, aux_cabs, options = self._tex_queue.popleft()
                 self._tex_queued_keys.discard(key)
                 self._tex_active_key = key
             try:
-                self._run_full_textures_job(catalog, model, aux_cabs)
+                self._run_full_textures_job(catalog, model, aux_cabs, options)
             except Exception as exc:
                 with self._tex_cond:
                     self._tex_errors[key] = f"贴图补全失败：{exc}"
@@ -229,15 +244,17 @@ class BridgeClient:
                         self._tex_active_key = None
                     self._tex_cond.notify_all()
 
-    def _run_full_textures_job(self, catalog: dict, model: dict, aux_cabs: tuple) -> None:
+    def _run_full_textures_job(self, catalog: dict, model: dict, aux_cabs: tuple, options: dict) -> None:
         game_path = self.validate_game_root(catalog["root"])
         model_src = scoped(game_path, model["source"])
         if stamp(model_src) != catalog["files"].get(model["source"]):
             raise RuntimeError("游戏文件已变化，请在库管理中重新扫描。")
         folder = self.model_cache_folder(catalog, model)
-        marker = folder / ".full_textures"
-        if marker.is_file():
+        revision = catalog.get("revision", "")
+        version = options.get("material_version", 0)
+        if self.texture_terminal(folder, revision, version):
             return
+        (folder / ".full_textures").unlink(missing_ok=True)
         folder.mkdir(parents=True, exist_ok=True)
         maps_bin = self.catalog_maps_bin(catalog)
         sorted_aux = sorted(
@@ -250,27 +267,29 @@ class BridgeClient:
             maps_bin,
             game_type,
             {
+                **options,
                 "cmd": "export_textures_only",
                 "model_source": model["source"],
                 "model_id": model["path_id"],
                 "model_offset": int(model.get("offset", -1)),
                 "model_cab": str(model.get("cab") or ""),
-                "aux_cabs": list(sorted_aux[:320]),
+                "aux_cabs": sorted_aux[:320],
+                "aux_truncated": len(sorted_aux) > 320,
                 "output_dir": str(folder),
                 "low_priority": True,
             },
             background=True,
         )
-        if int(res.get("failed", 0)):
-            raise RuntimeError(f"{res['failed']} 张贴图未能解码。")
-        tmp = folder / ".full_textures.part"
+        failed = int(res.get("failed", 0))
+        if failed and not res.get("diagnostics", {}).get("unresolved_refs"):
+            raise RuntimeError(f"{failed} 张贴图未能解码。")
         files = res.get("files")
         if files is None:
             files = sorted(p.name for p in folder.glob("*.png") if p.is_file())
-        if len(files) < int(res.get("total", 0)) or not all(scoped(folder, name).is_file() for name in files):
+        written = [name for name in files if scoped(folder, name).is_file()]
+        if len(written) + failed < max(len(files), int(res.get("total", 0))):
             raise RuntimeError("部分贴图未写入缓存。")
-        write_json(tmp, {"files": files})
-        tmp.replace(marker)
+        self._save_terminal(folder, revision, version, res, written)
 
     def reader_ready(self) -> bool:
         return self.exe.is_file()
@@ -442,14 +461,23 @@ class BridgeClient:
             bridge_game_type = (detect_info.bridge_game_type if detect_info else "") or adapter.bridge_game_type
             salt = adapter.catalog_salt if bridge_game_type == adapter.bridge_game_type else f"{adapter.catalog_salt}:{bridge_game_type}"
             uid = stable_id((str(game_path).casefold(), salt))
-            spec = adapter.build_scan_spec(scopes_clean, game_type=bridge_game_type)
-            spec["game_type"] = bridge_game_type
-            rules_id = stable_id(json.dumps(spec, sort_keys=True))
             lib_id = self._safe_lib_id(library_id or stable_id((adapter.id, str(game_path).casefold())))
             folder = self.library_catalog_dir(lib_id)
             saved_catalog = folder / "catalog.json"
             saved_cab = folder / "Maps" / "catalog.bin"
 
+            candidate = None
+            if saved_catalog.is_file():
+                try:
+                    candidate = known if known and known.get("root") == str(game_path) and "entries" in known else read_json(saved_catalog)
+                except (OSError, ValueError):
+                    pass
+            upgrade = bool(candidate and candidate.get("scan_schema") != SCAN_SCHEMA)
+            if upgrade:
+                scopes_clean = adapter.scan_scopes_for(None)
+            spec = adapter.build_scan_spec(scopes_clean, game_type=bridge_game_type)
+            spec["game_type"] = bridge_game_type
+            rules_id = stable_id(json.dumps(spec, sort_keys=True))
             base_result = {
                 "id": uid,
                 "library_id": lib_id,
@@ -457,20 +485,16 @@ class BridgeClient:
                 "packages": len(states),
                 "version": version,
                 "scopes": scopes_clean,
+                "schema_upgraded": upgrade,
                 "bytes": sum(v[0] for v in states.values()),
             }
 
             cached = None
-            if saved_catalog.is_file() and saved_cab.is_file():
-                try:
-                    candidate = known if known and known.get("root") == str(game_path) and "entries" in known else read_json(saved_catalog)
-                    if (candidate.get("root") == str(game_path) and candidate.get("id") == uid
-                            and candidate.get("profile") == bridge_game_type and candidate.get("adapter") == adapter.id
-                            and candidate.get("library_id", lib_id) == lib_id
-                            and candidate.get("rules_id") == rules_id):
-                        cached = candidate
-                except (OSError, ValueError, KeyError):
-                    cached = None
+            if (not upgrade and candidate and saved_cab.is_file()
+                    and candidate.get("root") == str(game_path) and candidate.get("id") == uid
+                    and candidate.get("profile") == bridge_game_type and candidate.get("adapter") == adapter.id
+                    and candidate.get("library_id", lib_id) == lib_id and candidate.get("rules_id") == rules_id):
+                cached = candidate
 
             cached_scopes = set(cached.get("scopes", [])) if cached else set()
             scopes_covered = cached is not None and set(scopes_clean).issubset(cached_scopes)
@@ -522,7 +546,7 @@ class BridgeClient:
 
                 self.progress = {"phase": "grouping"}
                 raw_data = read_json(raw_out)
-                if raw_data.get("MeshSchema") != MESH_SCHEMA:
+                if raw_data.get("MeshSchema") != MESH_SCHEMA or raw_data.get("ScanSchema") != SCAN_SCHEMA:
                     raise RuntimeError("读取器版本不匹配，请重新编译 Bridge 后更新游戏库。")
                 failed = set(raw_data.get("FailedSources", []))
                 if failed and (len(failed) == len(to_scan_rel) or (saved_catalog.exists() and not use_incremental)):
@@ -558,7 +582,8 @@ class BridgeClient:
                         continue
                     if not adapter.accept_scanned_entry(name, kind, scope):
                         continue
-                    key = stable_id((uid, rel_src, path_id, kind))
+                    cab = item.get("Cab") or ""
+                    key = stable_id((uid, rel_src, cab, path_id, kind))
                     entries[key] = {
                         "id": key,
                         "source": rel_src,
@@ -566,10 +591,12 @@ class BridgeClient:
                         "scope": scope,
                         "path_id": path_id,
                         "name": name,
-                        "cab": item.get("Cab", ""),
+                        "cab": cab,
                         "offset": int(item.get("Offset", -1)),
                         "comps": int(item.get("Comps", 0)),
                     }
+                    if kind == "GameObject":
+                        entries[key]["mesh_status"] = item.get("MeshStatus", "unknown")
                     if item.get("NeedsMesh"):
                         entries[key]["needs_mesh"] = True
                     if item.get("MeshKeys"):
@@ -609,9 +636,10 @@ class BridgeClient:
                     "adapter": adapter.id,
                     "profile": bridge_game_type,
                     "rules_id": rules_id,
+                    "scan_schema": SCAN_SCHEMA,
                     "mesh_schema": MESH_SCHEMA,
                     "failed_sources": sorted(failed),
-                    "revision": stable_id((uid, rules_id, version, sorted(states.items()))),
+                    "revision": stable_id((uid, SCAN_SCHEMA, rules_id, version, sorted(states.items()))),
                     "version": version,
                     "scopes": scan_scopes,
                     "files": states,
@@ -688,6 +716,31 @@ class BridgeClient:
         return None
 
     @classmethod
+    def extraction_info(cls, fbx: Path) -> dict:
+        """补图共享材质状态，几何和绑定始终来自本次选中的 FBX/动作。"""
+        manifest = cls.texture_manifest(fbx) or {}
+        status = dict(manifest.get("status", {}))
+        diagnostics = dict(manifest.get("diagnostics", {}))
+        terminal = {} if manifest.get("anim_only") else cls.texture_terminal(
+            fbx.parent, manifest.get("revision", ""), manifest.get("material_version", 0))
+        for key in ("material", "texture"):
+            if key in terminal.get("extraction", {}):
+                status[key] = terminal["extraction"][key]
+        counts = terminal.get("diagnostics", {})
+        for key in ("materials", "unresolved_refs", "missing_sources", "dependency_truncated"):
+            if key in counts:
+                diagnostics[key] = counts[key]
+        if counts.get("stale_index_sources"):
+            diagnostics["stale_index_sources"] = sorted(
+                set(diagnostics.get("stale_index_sources", ())) | set(counts["stale_index_sources"]))
+        return {
+            "materials": manifest.get("materials", {}),
+            "status": status,
+            "diagnostics": diagnostics,
+            "degraded": terminal.get("status") in ("degraded", "unresolved"),
+        }
+
+    @classmethod
     def diffuse_manifest(cls, fbx: Path) -> list[str] | None:
         data = cls.texture_manifest(fbx)
         return data["diffuse_files"] if data is not None else None
@@ -707,6 +760,8 @@ class BridgeClient:
         material_version: int = 0,
         texture_slots: tuple[str, ...] = (),
         material_properties: tuple[str, ...] = (),
+        diffuse_slots: tuple[str, ...] = (),
+        non_diffuse_patterns: tuple[str, ...] = (),
         motion_only: bool = False,
         include_expressions: bool = False,
     ) -> Path:
@@ -723,16 +778,19 @@ class BridgeClient:
                 raise RuntimeError("游戏文件已变化，请在库管理中重新扫描。")
 
         folder = self.model_cache_folder(catalog, model)
+        options = dict(material_version=material_version, texture_slots=texture_slots,
+                       material_properties=material_properties, diffuse_slots=diffuse_slots,
+                       non_diffuse_patterns=non_diffuse_patterns)
         fbx_name = "static.fbx"
         if clip:
             key = clip["id"]
             if base_clip or extra_clips:
                 # 合并策略更新只使多片段缓存失效，不影响原始模型和单段动作。
-                key_parts = ["merge-v2", key]
+                key_parts = ["merge-v3", key]
                 if base_clip:
-                    key_parts.extend((base_clip["source"], base_clip["path_id"], base_clip.get("offset", -1)))
+                    key_parts.extend((base_clip["source"], base_clip.get("cab", ""), base_clip["path_id"]))
                 for ec in extra_clips:
-                    key_parts.extend((ec["source"], ec["path_id"], ec.get("offset", -1)))
+                    key_parts.extend((ec["source"], ec.get("cab", ""), ec["path_id"]))
                 key = stable_id(tuple(key_parts))
             fbx_name = f"{'anim' if anim_only else 'clip'}_{key}.fbx"
             if motion_only:
@@ -757,15 +815,14 @@ class BridgeClient:
                 self.invalidate_model_cache(catalog, model)
 
             if not force_refresh and usable(target_fbx):
-                check_materials = not anim_only and (require_manifest or material_version > 0)
-                manifest = self.texture_manifest(target_fbx) if check_materials else None
-                current = not check_materials or (
-                    manifest is not None and manifest.get("material_version", 0) == material_version
-                    and all((folder / name).is_file() for name in manifest["diffuse_files"])
-                )
+                manifest = self.texture_manifest(target_fbx)
+                current = (manifest is not None and "status" in manifest and "diagnostics" in manifest
+                           and manifest.get("revision") == catalog.get("revision", "")
+                           and (anim_only or manifest.get("material_version") == material_version)
+                           and all((folder / name).is_file() for name in manifest["diffuse_files"]))
                 if current:
                     if all_textures and not anim_only:
-                        self.ensure_full_textures(catalog, model, aux_cabs)
+                        self.ensure_full_textures(catalog, model, aux_cabs, **options)
                     if not background:
                         self.preview_progress = {"active": False, "stage": "加载模型…", "pct": 70}
                     return target_fbx
@@ -795,8 +852,7 @@ class BridgeClient:
             pending = target_fbx.with_suffix(".pending" + target_fbx.suffix)
             payload = {
                 "cmd": "export_fbx",
-                "texture_slots": texture_slots,
-                "material_properties": material_properties,
+                **options,
                 "model_source": model["source"],
                 "model_id": model["path_id"],
                 "model_offset": int(model.get("offset", -1)),
@@ -805,6 +861,7 @@ class BridgeClient:
                 "clip_id": clip["path_id"] if clip else "",
                 "clip_offset": int(clip.get("offset", -1)) if clip else -1,
                 "clip_cab": str(clip.get("cab") or "") if clip else "",
+                "base_clip_cab": str(base_clip.get("cab") or "") if base_clip else "",
                 "base_clip_source": base_clip["source"] if isinstance(base_clip, dict) else "",
                 "base_clip_id": base_clip["path_id"] if isinstance(base_clip, dict) else "",
                 "base_clip_offset": int(base_clip.get("offset", -1)) if isinstance(base_clip, dict) else -1,
@@ -812,11 +869,13 @@ class BridgeClient:
                     {
                         "source": ec["source"],
                         "id": ec["path_id"],
+                        "cab": ec.get("cab", ""),
                         "offset": int(ec.get("offset", -1)),
                     }
                     for ec in extra_clips
                 ],
-                "aux_cabs": list(sorted_aux[:320]),
+                "aux_cabs": sorted_aux[:320],
+                "aux_truncated": len(sorted_aux) > 320,
                 "output": str(pending),
                 "anim_only": bool(anim_only and clip),
                 "motion_only": motion_only,
@@ -839,23 +898,34 @@ class BridgeClient:
                 result = self.daemon.request(game_path, maps_bin, game_type, payload, on_progress=_on_prog, background=background)
                 if not usable(pending):
                     raise RuntimeError("未生成预览轨道，请更新读取器。" if motion_only else "未能生成可预览的模型。")
+                if require_manifest and "diffuse_files" not in result:
+                    raise RuntimeError("读取器未返回 FBX 材质清单，请重新编译 Bridge。")
                 pending.replace(target_fbx)
                 if not known_shapes and result.get("shape_cabs"):
                     write_json(shape_file, {"cabs": result["shape_cabs"]})
-                if not anim_only and "diffuse_files" in result:
+                if "diffuse_files" in result or "status" in result:
                     manifest = target_fbx.with_suffix(".textures.json")
                     temp = manifest.with_suffix(".pending")
                     write_json(temp, {
                         "fbx_stamp": stamp(target_fbx),
-                        "diffuse_files": result["diffuse_files"],
+                        "diffuse_files": result.get("diffuse_files", []),
+                        "status": result.get("status", {}),
+                        "diagnostics": result.get("diagnostics", {}),
+                        "revision": catalog.get("revision", ""),
+                        "anim_only": anim_only,
                         "materials": result.get("materials", {}),
                         "material_version": material_version,
                     })
                     temp.replace(manifest)
+                    status = result.get("status", {})
+                    if (not anim_only and status.get("material") in ("none", "unresolved")
+                            and result.get("diagnostics", {}).get("materials") == 0):
+                        self._save_terminal(folder, catalog.get("revision", ""), material_version, result, [])
                 if all_textures and not anim_only:
-                    self.ensure_full_textures(catalog, model, aux_cabs)
+                    self.ensure_full_textures(catalog, model, aux_cabs, **options)
             finally:
                 pending.unlink(missing_ok=True)
+                target_fbx.with_suffix(".textures.pending").unlink(missing_ok=True)
                 if not background:
                     self.preview_progress = {"active": False, "stage": "加载模型…", "pct": 70}
 
