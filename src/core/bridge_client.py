@@ -268,6 +268,7 @@ class BridgeClient:
             game_type,
             {
                 **options,
+                "skip_external_shaders": bool(model.get("skip_external_shaders")),
                 "cmd": "export_textures_only",
                 "model_source": model["source"],
                 "model_id": model["path_id"],
@@ -772,6 +773,9 @@ class BridgeClient:
         if stamp(model_src) != catalog["files"].get(model["source"]):
             raise RuntimeError("游戏文件已变化，请在库管理中重新扫描。")
         base_clip = clip.get("base_clip") if clip else None
+        requires_base = bool(clip and clip.get("requires_base_clip"))
+        if requires_base and not base_clip:
+            raise RuntimeError("缺少必需的基础动作，请更新游戏库。")
         extra_clips = [ec for ec in (clip.get("extra_clips") or ()) if isinstance(ec, dict)] if clip else []
         for dependency in (clip, base_clip, *extra_clips):
             if dependency and stamp(scoped(game_path, dependency["source"])) != catalog["files"].get(dependency["source"]):
@@ -786,7 +790,7 @@ class BridgeClient:
             key = clip["id"]
             if base_clip or extra_clips:
                 # 合并策略更新只使多片段缓存失效，不影响原始模型和单段动作。
-                key_parts = ["merge-v3", key]
+                key_parts = ["merge-body-v1" if requires_base else "merge-v3", key]
                 if base_clip:
                     key_parts.extend((base_clip["source"], base_clip.get("cab", ""), base_clip["path_id"]))
                 for ec in extra_clips:
@@ -817,6 +821,7 @@ class BridgeClient:
             if not force_refresh and usable(target_fbx):
                 manifest = self.texture_manifest(target_fbx)
                 current = (manifest is not None and "status" in manifest and "diagnostics" in manifest
+                           and (not requires_base or manifest["status"].get("binding") == "ok")
                            and manifest.get("revision") == catalog.get("revision", "")
                            and (anim_only or manifest.get("material_version") == material_version)
                            and all((folder / name).is_file() for name in manifest["diffuse_files"]))
@@ -862,6 +867,7 @@ class BridgeClient:
                 "clip_offset": int(clip.get("offset", -1)) if clip else -1,
                 "clip_cab": str(clip.get("cab") or "") if clip else "",
                 "base_clip_cab": str(base_clip.get("cab") or "") if base_clip else "",
+                "required_base_paths": model.get("core_body_paths", ()) if requires_base else (),
                 "base_clip_source": base_clip["source"] if isinstance(base_clip, dict) else "",
                 "base_clip_id": base_clip["path_id"] if isinstance(base_clip, dict) else "",
                 "base_clip_offset": int(base_clip.get("offset", -1)) if isinstance(base_clip, dict) else -1,
@@ -882,6 +888,7 @@ class BridgeClient:
                 "include_expressions": bool(motion_only and include_expressions),
                 "known_shapes": known_shapes,
                 "static_mesh": bool(model.get("static_mesh") and not clip),
+                "skip_external_shaders": bool(model.get("skip_external_shaders")),
                 "all_textures": bool(all_textures),
                 "low_priority": bool(background),
                 "rebase": bool(clip and rebase_bone),
@@ -896,6 +903,8 @@ class BridgeClient:
                 self.preview_progress = {"active": True, "stage": "读取模型…", "pct": 5}
             try:
                 result = self.daemon.request(game_path, maps_bin, game_type, payload, on_progress=_on_prog, background=background)
+                if requires_base and result.get("status", {}).get("binding") != "ok":
+                    raise RuntimeError("必需的基础动作未绑定，无法播放。")
                 if not usable(pending):
                     raise RuntimeError("未生成预览轨道，请更新读取器。" if motion_only else "未能生成可预览的模型。")
                 if require_manifest and "diffuse_files" not in result:

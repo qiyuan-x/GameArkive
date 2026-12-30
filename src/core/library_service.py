@@ -840,6 +840,8 @@ class LibraryService:
             if action_id not in entity.actions:
                 raise ValueError("未找到选中的动作。")
             action = entity.actions[action_id]
+            if action.get("motion_base") and action["motion_base"] != model.get("motion_base"):
+                raise ValueError("该动作与所选模型的骨架不匹配。")
         else:
             action = None
         return entity, model, action

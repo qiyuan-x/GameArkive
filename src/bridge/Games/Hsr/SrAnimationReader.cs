@@ -37,7 +37,7 @@ internal static class SrAnimationReader
         if (clip.m_MuscleClip?.m_Clip?.m_ACLClip is not MHYACLClip mhy ||
             mhy.m_ClipData is not { Length: > 0 } src) return true;
 
-        // 只在对齐验证通过后替换数据。用一个小 POH 对象调整下一次分配的位置。
+        // 小数组可能落入另一块 POH 空闲区。用同量级、对齐步长相差 8 字节的数组调整位置。
         for (int attempt = 0; attempt < 8; attempt++)
         {
             var arr = GC.AllocateArray<byte>(src.Length, pinned: true);
@@ -57,7 +57,8 @@ internal static class SrAnimationReader
                 mhy.m_ClipData = arr;
                 return true;
             }
-            if (((src.Length + 7) & 8) != 0) GC.KeepAlive(GC.AllocateArray<byte>(16, pinned: true));
+            if (((src.Length + 7) & 8) != 0)
+                GC.KeepAlive(GC.AllocateArray<byte>(src.Length + 8, pinned: true));
         }
         return false;
     }

@@ -148,6 +148,7 @@ internal static partial class ServeEngine
 
         var clipCab = ReadOptionalString(req, "clip_cab");
         var baseCab = ReadOptionalString(req, "base_clip_cab");
+        var requiredBasePaths = ReadNames(req, "required_base_paths");
         string? clipPath = null;
         long? clipId = null;
         long clipOffset = -1L;
@@ -210,7 +211,8 @@ internal static partial class ServeEngine
         // ==================== 阶段 1：轻量元数据依赖发现 ====================
         EmitProgress("读取模型…", 22);
         var plan = DiscoverModel(game, cabIndex, modelPath, modelId, modelOffset, auxOffsets, modelCab, animOnly,
-            clipPath, clipId, clipOffset, baseClipPath, baseClipId, baseClipOffset, extraClipRefs, includeShapes, clipCab, baseCab);
+            clipPath, clipId, clipOffset, baseClipPath, baseClipId, baseClipOffset, extraClipRefs, includeShapes, clipCab, baseCab,
+            skipExternalShaders: req.TryGetProperty("skip_external_shaders", out var skipShaders) && skipShaders.GetBoolean());
 
         // 上次预览已经解析出分离表情网格，直接随骨架加载，避免先做一次无网格的转换。
         if (includeShapes && req.TryGetProperty("known_shapes", out var known) && known.GetBoolean())
@@ -221,9 +223,16 @@ internal static partial class ServeEngine
         // ==================== 阶段 2：单次干净原生 LoadFiles + 导出 ====================
         EmitProgress(animOnly ? "加载动作…" : "加载模型…", 38);
 
-        static void MergeExtraAnimationTracks(ModelConverter sc)
+        void MergeExtraAnimationTracks(ModelConverter sc)
         {
-            if (sc.AnimationList == null || sc.AnimationList.Count < 2) return;
+            // 合并前检查第二片自己的主骨轨，不能拿第一片或其他部件的装饰轨充数。
+            if (baseClipId.HasValue && (sc.AnimationList.Count < 2 ||
+                !sc.AnimationList[1].TrackList.Any(t => !string.IsNullOrEmpty(t.Path) &&
+                    (requiredBasePaths.Count == 0 || requiredBasePaths.Any(p =>
+                        t.Path == p || t.Path.EndsWith("/" + p, StringComparison.Ordinal))) &&
+                    t.Translations.Count + t.Rotations.Count + t.EulerRotations.Count + t.Scalings.Count > 0)))
+                throw new InvalidDataException("基础动作没有可用骨骼轨道。");
+            if (sc.AnimationList.Count < 2) return;
             var primary = sc.AnimationList[0];
             // 同一脸部网格上有多个表情通道，不能按节点路径去重。
             var tracks = new Dictionary<(string Path, string? Channel), ImportedAnimationKeyframedTrack>();
@@ -278,6 +287,11 @@ internal static partial class ServeEngine
             int degreeOfParallelism)
         {
             report = new ExportReport(cabIndex, plan.Truncation(req));
+            if ((baseClipId.HasValue || requiredBasePaths.Count > 0) && curBaseClip == null)
+            {
+                report.Binding = "missing_base_clip";
+                throw new InvalidDataException("未找到或无法读取必需的基础动作。");
+            }
             var mergedInputs = new List<AnimationClip>();
             if (curClip != null)
             {
@@ -567,7 +581,7 @@ internal static partial class ServeEngine
 
             if (scene == null)
             {
-                if (clip != null) report.Binding = "no_tracks";
+                if (clip != null && report.Binding != "missing_base_clip") report.Binding = "no_tracks";
                 return report.Failure(lastErr?.Message ?? WithLoggerHint("该模型条目没有可导出的网格，请切换其他外观。"));
             }
             tConvert = sw.ElapsedMilliseconds;
@@ -582,8 +596,8 @@ internal static partial class ServeEngine
             report.Tracks = tracks;
             report.ConvertedBones = scene.AnimationList.SelectMany(a => a.TrackList)
                 .Count(t => t.Rotations.Count + t.EulerRotations.Count + t.Translations.Count + t.Scalings.Count > 0);
-            report.Binding = clip == null ? "static" : baseClipId.HasValue && baseClip == null ? "missing_base_clip"
-                : tracks == 0 || (report.ExpectedBones > 0 && report.ConvertedBones == 0) ? "no_tracks" : "ok";
+            report.Binding = clip == null ? "static" :
+                tracks == 0 || (report.ExpectedBones > 0 && report.ConvertedBones == 0) ? "no_tracks" : "ok";
             if (clip != null && (tracks == 0 || report.Binding == "no_tracks"))
                 return report.Failure("所选动作没有可用骨骼轨道。");
             if (!animOnly && report.Meshes == 0)
@@ -708,7 +722,8 @@ internal static partial class ServeEngine
         cabIndex.EnsureLoaded();
         Directory.CreateDirectory(outDir);
 
-        var plan = DiscoverModel(game, cabIndex, modelPath, modelId, modelOffset, auxOffsets, modelCab);
+        var plan = DiscoverModel(game, cabIndex, modelPath, modelId, modelOffset, auxOffsets, modelCab,
+            skipExternalShaders: req.TryGetProperty("skip_external_shaders", out var skipShaders) && skipShaders.GetBoolean());
         var finalMgr = plan.Load(game, cabIndex);
         try
         {

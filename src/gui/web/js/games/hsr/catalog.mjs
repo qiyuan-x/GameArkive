@@ -10,9 +10,12 @@ export const icons = {
 };
 
 export function variantActions({ shared, own, model }) {
-  // 不把普通形态动作塞给另一套骨架。无独立动作的外观沿用基础动作。
+  // 先隔离骨架，再决定无独立动作的外观能否沿用基础动作。
+  const sameRig = a => (a.motion_base || '') === (model.motion_base || '');
+  own = own.filter(sameRig);
+  shared = shared.filter(sameRig);
   if (!own.length) return shared;
-  const fallback = shared.find(a => a.id === model.idle_action_id);
+  const fallback = model.variant_key && shared.find(a => a.id === model.idle_action_id);
   return fallback ? [fallback, ...own] : own;
 }
 

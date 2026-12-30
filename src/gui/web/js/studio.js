@@ -157,7 +157,8 @@ function actionsForCurrentModel() {
   if (model.static_only ?? model.is_weapon) return [];
   const variant = model.variant_key || '';
   const base = model.motion_base || '';
-  const shared = all.filter(a => (a.variant_key || '') === base);
+  const shared = all.filter(a => (a.variant_key || '') === base ||
+    (!a.variant_key && a.motion_base === base));
   if (variant === base) return shared;
 
   const own = all.filter(a => a.variant_key === variant);
@@ -674,7 +675,7 @@ function drawModels() {
       ? m.form_name : mappedHeading(m.skin_name || m.form_name);
     const head = el('div', 'variant-head');
     head.append(el('b', '', title || m.name));
-    const kind = m.skin_name ? '时装' : ({ mech: '机甲', attachment: '部件' }[m.component_kind]);
+    const kind = m.skin_name ? '时装' : ({ mech: '机甲', attachment: '部件', weapon: '武器' }[m.component_kind]);
     if (kind) head.append(el('span', 'art2d-tag', kind));
     else if (m.scene_key === 'render') head.append(el('span', 'art2d-tag', m.scene_label));
     else if (m.motion_base || m.form_name) head.append(el('span', 'art2d-tag', '形态'));

@@ -133,7 +133,7 @@ def enemy_info(code: str) -> tuple[str, str, bool]:
     items = _simple_items_index("enemies")
     entry = items.get((code or "").strip().casefold())
     if entry and str(entry.get("cn") or "").strip():
-        return str(entry["cn"]).strip(), str(entry.get("en") or code).strip(), True
+        return str(entry["cn"]).strip(), str(entry.get("en") or "").strip(), True
     return code, "", False
 
 

@@ -64,7 +64,8 @@ internal static partial class ServeEngine
         long modelOffset, List<(string fullPath, long offset)> auxOffsets, string modelCab, bool animOnly = false,
         string? clipPath = null, long? clipId = null, long clipOffset = -1,
         string? baseClipPath = null, long? baseClipId = null, long baseClipOffset = -1,
-        List<ClipRef>? extraClips = null, bool includeShapes = false, string clipCab = "", string baseCab = "")
+        List<ClipRef>? extraClips = null, bool includeShapes = false, string clipCab = "", string baseCab = "",
+        bool skipExternalShaders = false)
     {
         var finalOffsets = new Dictionary<string, HashSet<long>>(StringComparer.OrdinalIgnoreCase);
 
@@ -198,7 +199,7 @@ internal static partial class ServeEngine
                         Follow(file, animator.m_Avatar, mesh: true);
                         break;
                     case Material mat when !animOnly:
-                        Follow(file, mat.m_Shader);
+                        if (!skipExternalShaders) Follow(file, mat.m_Shader);
                         if (mat.m_SavedProperties?.m_TexEnvs != null)
                             foreach (var env in mat.m_SavedProperties.m_TexEnvs) Follow(file, env.Value.m_Texture);
                         break;

@@ -9,6 +9,7 @@ const PATH_ICON_SVG = {
   存护: '<svg viewBox="0 0 24 24"><path d="M12 3 5 6.8v5c0 4.6 3 7.8 7 9.2 4-1.4 7-4.6 7-9.2v-5Z"/><path d="M12 7.5v8"/></svg>',
   丰饶: '<svg viewBox="0 0 24 24"><path d="M12 20c4.5-3 6-7 6-11-3.5 0-6 2.5-6 6 0-3.5-2.5-6-6-6 0 4 1.5 8 6 11Z"/></svg>',
   记忆: '<svg viewBox="0 0 24 24"><path d="M12 3.5 18 12l-6 8.5L6 12Z"/><circle cx="12" cy="12" r="2.2"/></svg>',
+  欢愉: '<svg viewBox="0 0 24 24"><path d="M3 5q9 4 18 0v5c0 6-5 10-9 11-4-1-9-5-9-11Z"/><path d="m6.5 10 3 1m8-1-3 1M8 14q4 5 8 0"/></svg>',
 };
 const DEFAULT_PATH_SVG = '<svg viewBox="0 0 24 24"><path d="m12 4 2.4 5.6L20 12l-5.6 2.4L12 20l-2.4-5.6L4 12l5.6-2.4Z"/></svg>';
 const FOUR_POINT_STAR = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.5 14.6 9.4 22.5 12 14.6 14.6 12 22.5 9.4 14.6 1.5 12 9.4 9.4Z"/></svg>';
