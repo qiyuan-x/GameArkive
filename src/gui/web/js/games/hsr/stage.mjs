@@ -24,8 +24,8 @@ export function drawStage(ctx, w, h) {
   for (let i = 0; i < 280; i++) {
     const sx = nextRand() * w;
     const sy = nextRand() * h * 0.86;
-    const sr = 0.5 + nextRand() * 1.45;
-    const sa = 0.25 + nextRand() * 0.7;
+    const sr = 0.35 + nextRand() * 0.82;
+    const sa = 0.18 + nextRand() * 0.55;
     ctx.fillStyle = `rgba(225, 236, 255, ${sa.toFixed(2)})`;
     ctx.beginPath();
     ctx.arc(sx, sy, sr, 0, Math.PI * 2);
@@ -43,7 +43,7 @@ export function createFloor() {
   const canvas = document.createElement?.('canvas');
   const ctx = canvas?.getContext?.('2d');
   if (!canvas || !ctx) return null;
-  const size = 512;
+  const size = 1024;
   canvas.width = size;
   canvas.height = size;
   const cx = size / 2;
@@ -70,9 +70,10 @@ export function createFloor() {
   ctx.arc(cx, cy, size * 0.41, 0, Math.PI * 2);
   ctx.stroke();
 
+  const stage = ctx.getImageData(0, 0, size, size);
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  const geom = new THREE.CircleGeometry(2.6, 64);
+  const geom = new THREE.CircleGeometry(1, 96);
   geom.rotateX(-Math.PI / 2);
   const mat = new THREE.MeshBasicMaterial({
     map: tex,
@@ -82,6 +83,36 @@ export function createFloor() {
   });
   const disc = new THREE.Mesh(geom, mat);
   disc.name = '__hsr_stage_floor__';
+  disc.userData.contact = points => {
+    ctx.putImageData(stage, 0, 0);
+    for (const p of points) {
+      const x = cx * (1 + p.x), y = cy * (1 + p.z);
+      const gradient = ctx.createRadialGradient(x, y, 0, x, y, size * 0.095);
+      gradient.addColorStop(0, 'rgba(5, 8, 28, 0.90)');
+      gradient.addColorStop(0.35, 'rgba(10, 14, 40, 0.62)');
+      gradient.addColorStop(1, 'rgba(16, 22, 48, 0)');
+      ctx.fillStyle = gradient;
+      ctx.fillRect(0, 0, size, size);
+    }
+    tex.needsUpdate = true;
+  };
   disc.renderOrder = -1;
   return disc;
+}
+
+export function placeFloor(floor, box, model) {
+  const height = Math.max(0.1, box.max.y - box.min.y);
+  floor.scale.setScalar(height * 1.08);
+  floor.position.y = box.min.y - height * 0.001;
+  floor.position.z = THREE.MathUtils.clamp(0, box.min.z, box.max.z);
+  const feet = ['Ankle_L', 'Ankle_R'].map(name => model.getObjectByName(name)).filter(Boolean);
+  const points = feet.map(b => b.getWorldPosition(new THREE.Vector3()).sub(floor.position).divideScalar(floor.scale.x));
+  for (const p of points) p.z += 0.035;
+  floor.userData.contact(points.length ? points : [new THREE.Vector3()]);
+}
+
+export function fitStage(texture, aspect) {
+  const ratio = aspect / (texture.image.width / texture.image.height);
+  texture.repeat.set(Math.min(1, ratio), Math.min(1, 1 / ratio));
+  texture.offset.set((1 - texture.repeat.x) * 0.5, (1 - texture.repeat.y) * 0.5);
 }

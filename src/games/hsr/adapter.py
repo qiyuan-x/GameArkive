@@ -12,6 +12,7 @@ from games.mapping_store import mapping_fingerprint
 from games.media import index_images, keep_image, media_item
 from . import catalog as rules
 from .media import build_lightcones
+from . import materials
 from .metadata import (
     LIGHTCONE_RE,
     ACTION_GROUPS,
@@ -246,13 +247,16 @@ class HsrAdapter(GameAdapter):
     name = "崩坏：星穹铁道"
     bridge_game_type = "SR"
     scan_scope_deps = {"enemies": ("characters",), "images": ("lightcones",)}
-    preview_material_properties = ("_ShadowColor", "_EyeShadowColor")
-    preview_non_diffuse_patterns = (
-        r"ValuesLUT|FaceMap|Face_?Expression|ExpressionMap|LightMap|Matcap|Stockings?|Ramp|_ILM",
-    )
+    preview_diffuse_slots = materials.DIFFUSE_SLOTS
+    preview_texture_slots = materials.TEXTURE_SLOTS
+    preview_material_properties = materials.MATERIAL_PROPERTIES
+    preview_non_diffuse_patterns = materials.NON_DIFFUSE_PATTERNS
     executable_names = ("StarRail.exe",)
     default_shader = "toon"
     catalog_salt = "v3"
+
+    def preview_material_version(self, model: dict) -> int:
+        return materials.MATERIAL_VERSION
 
     def effective_salt(self) -> str:
         return f"{self.catalog_salt}:{mapping_fingerprint(self.id)}"

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { isHelperMesh, surfaceOptions } from '../../preview_materials.mjs';
+import { isHelperMesh, loadAtlas, surfaceOptions } from '../../preview_materials.mjs';
 import { stylized } from './surfaces.mjs';
 
 export { outlineMaterial } from './surfaces.mjs';
@@ -57,22 +57,6 @@ export function bindHead(materials, head) {
       headFront.value.copy(front).transformDirection(head.matrixWorld).transformDirection(camera.matrixWorldInverse);
     };
   }
-}
-
-// 分区图保存的是数据。交给浏览器异步解码，不能预乘透明度或改变色域。
-async function loadAtlas(loader, url, flipY) {
-  // 内嵌图片只能按 img-src 读取，不能走 fetch。
-  if (typeof createImageBitmap !== 'function' || /^(data|blob):/i.test(url)) return loader.loadAsync(url);
-  const response = await fetch(url);
-  if (!response.ok) throw new Error('贴图加载失败');
-  const image = await createImageBitmap(await response.blob(), {
-    imageOrientation: flipY ? 'flipY' : 'none',
-    premultiplyAlpha: 'none', colorSpaceConversion: 'none',
-  });
-  const texture = new THREE.Texture(image);
-  texture.needsUpdate = true;
-  texture.addEventListener('dispose', () => image.close());
-  return texture;
 }
 
 // 只读取当前 FBX 清单中的同名贴图。一个图集只解码一次，切换模型后不回填旧结果。

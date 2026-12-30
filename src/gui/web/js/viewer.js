@@ -4,7 +4,7 @@ import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import { MToonMaterial, MToonMaterialOutlineWidthMode } from '@pixiv/three-vrm-materials-mtoon';
 import { frameScale, shotNumber } from './camera_math.mjs';
 import {
-  meshRig, drivenRigs, prepareRig, applyRigVisibility, setRigVisibility, syncStowedMeshes, indexRigBindings, overlayTracks,
+  meshRig, defaultRig, prepareRig, applyRigVisibility, setRigVisibility, syncStowedMeshes, indexRigBindings, overlayTracks,
 } from './rig_binding.mjs';
 import { decodeMotion } from './preview_motion.mjs';
 import { bindPreviewMeshes } from './skin_binding.mjs';
@@ -158,7 +158,7 @@ function wrapBoneOffsetGroup(model, bipName) {
 }
 
 function buildMeshCollections(meshItems, model, profile, layerNames) {
-  for (const item of meshItems) item.ownerRig = item.bipPrefix = meshRig(item.node);
+  for (const item of meshItems) item.ownerRig = item.bipPrefix = meshRig(item.node, profile.rig);
   const groups = profile.collections?.(meshItems, layerNames) || [];
   const distinctBips = new Set(meshItems.map(m => m.bipPrefix).filter(Boolean));
 
@@ -537,7 +537,7 @@ function computeBodyBounds(model) {
   return { box, count: visibleMeshes.length };
 }
 
-function computeFaceTarget(model, bodyBox) {
+function computeFaceTarget(model, bodyBox, heads, strategy = defaultRig) {
   model.updateMatrixWorld(true);
   const faceMeshes = [];
   model.traverse(node => {
@@ -559,14 +559,7 @@ function computeFaceTarget(model, bodyBox) {
     }
   }
 
-  let headBone = null;
-  model.traverse(node => {
-    if (headBone) return;
-    const n = (node.name || '').toLowerCase();
-    if (/^(?:bip[0-9]+[ _])?head(?:_m)?$/.test(n)) {
-      headBone = node;
-    }
-  });
+  const headBone = strategy.findAnyHead?.(model) || heads.values().next().value;
   if (headBone) {
     const pos = new THREE.Vector3();
     headBone.getWorldPosition(pos);
@@ -641,7 +634,8 @@ function textureUploader(renderer, current, background = false) {
   let deadline = 0;
   let pixels = 0;
   return async texture => {
-    await texture.image?.decode?.().catch(() => {});
+    // WebView2 隐藏窗口不会调度 HTMLImageElement.decode，onload 后可直接上传。
+    if (!document.hidden) await texture.image?.decode?.().catch(() => {});
     if (!current()) return;
     const upload = async () => {
       if (!current()) return;
@@ -689,7 +683,7 @@ async function waitModelTexturesReady(model, managerDonePromise, timeoutMs = 600
           img.addEventListener('load', finish, { once: true });
           img.addEventListener('error', finish, { once: true });
         }));
-      } else if (typeof img.decode === 'function') {
+      } else if (!document.hidden && typeof img.decode === 'function') {
         pending.push(img.decode().catch(() => {}));
       }
     }
@@ -711,12 +705,86 @@ async function waitModelTexturesReady(model, managerDonePromise, timeoutMs = 600
   }
 }
 
+function collectMeshes(model, profile, materials) {
+  const collected = [];
+  model.traverse(node => {
+    if (node.isLight || node.isCamera) {
+      node.visible = false;
+      return;
+    }
+    if (!node.isMesh) return;
+    collected.push(node);
+  });
+
+  const hasHighDetailBody = collected.some(node => {
+    if (profile.isHelper(node, materials) || isLodProxyMesh(node)) return false;
+    return /(?:body|cloth|dress|hair|skirt|coat|torso)/i.test(node.name || '');
+  });
+  return { collected, hasHighDetailBody };
+}
+
+function previewMaterial(profile, node, helper, materials, toon, overlay) {
+  const create = source => profile.createMaterial(source, node.name, helper, materials, toon, overlay);
+  return Array.isArray(node.material) ? node.material.map(create) : create(node.material);
+}
+
+function bindRig(model, items, profile, materialsOf) {
+  const heads = prepareRig(model, items, profile.rig);
+  if (profile.bindHead) {
+    for (const item of items) profile.bindHead(materialsOf(item.node), heads.get(item.ownerRig));
+  }
+  return heads;
+}
+
+function checkStage(profile, driven, heads) {
+  return profile.checkStage && (driven.size > 0 || (profile.rig?.checkRest && heads.size > 0));
+}
+
+function loadSurfaceMaps(profile, items, materialsOf, textures, cache, current, upload) {
+  const visible = items.filter(item => item.node.visible).map(item => materialsOf(item.node));
+  return profile.loadMaps?.(visible, textures, cache, current, upload);
+}
+
+function attachCloneOverlay(src, mat, suffix, renderOrder = 0) {
+  let overlay;
+  if (src.isSkinnedMesh && src.skeleton) {
+    overlay = new THREE.SkinnedMesh(src.geometry, mat);
+    overlay.bind(src.skeleton, src.bindMatrix);
+    overlay.bindMode = src.bindMode;
+    if (src.bindMatrixInverse && overlay.bindMatrixInverse) {
+      overlay.bindMatrixInverse.copy(src.bindMatrixInverse);
+    }
+    if (src.morphTargetInfluences) overlay.morphTargetInfluences = src.morphTargetInfluences;
+  } else {
+    overlay = new THREE.Mesh(src.geometry, mat);
+  }
+  overlay.userData.isOutline = true;
+  overlay.name = `${src.name || 'mesh'}${suffix}`;
+  overlay.position.copy(src.position);
+  overlay.quaternion.copy(src.quaternion);
+  overlay.scale.copy(src.scale);
+  overlay.frustumCulled = false;
+  if (renderOrder) overlay.renderOrder = renderOrder;
+  src.parent.add(overlay);
+  return overlay;
+}
+
+function attachOutline(item, surface, profile, height) {
+  if (!surface || item.isHelper || item.isLodProxy || /eye|lash|brow|sticker/i.test(item.name)) return null;
+  const face = /face(?:$|_|[0-9])/i.test(item.name);
+  const width = height * (face ? 0.00065 : 0.0014);
+  const create = m => (profile.outlineMaterial || createMToonOutlineMaterial)(m, width, face);
+  const mat = Array.isArray(surface) ? surface.map(create) : create(surface);
+  return attachCloneOverlay(item.node, mat, '__outline');
+}
+
 /**
  * 轻量级单实例离屏 3D 封面渲染器（用于卡片手动刷新）：
  * 支持播放 Idle 动作帧，按 3/4 侧面全身构图拍照，拍完即释放显存。
  */
 export class ThumbRenderer {
   constructor(width = 320, height = 440) {
+    this.serial = 0;
     this.width = width;
     this.height = height;
     this.scene = new THREE.Scene();
@@ -742,7 +810,9 @@ export class ThumbRenderer {
     this.scene.add(hemi, key, fill);
   }
 
-  async renderSidePortrait(fbxUrl, shaderMode = 'textured', { adapterId = '', materials = {}, textures = [] } = {}) {
+  async renderSidePortrait(fbxUrl, shaderMode = 'textured', { adapterId = '', materials = {}, textures = [], outline = false } = {}) {
+    const version = ++this.serial;
+    const current = () => version === this.serial;
     const manager = createSafeLoadingManager();
     let resolveManager;
     let managerPending = false;
@@ -762,25 +832,13 @@ export class ThumbRenderer {
     let surfacePass;
 
     try {
-      const collected = [];
-      model.traverse(node => {
-        if (node.isLight || node.isCamera) {
-          node.visible = false;
-          return;
-        }
-        if (node.isMesh) collected.push(node);
-      });
-
-      const hasHighDetailBody = collected.some(node => {
-        if (profile.isHelper(node) || isLodProxyMesh(node)) return false;
-        return /(?:body|cloth|dress|hair|skirt|coat|torso)/i.test(node.name || '');
-      });
-
+      if (!current()) return null;
+      const { collected, hasHighDetailBody } = collectMeshes(model, profile, materials);
       const meshItems = [];
       const overlaySources = [];
       const useOverlay = shaderMode === 'textured' || shaderMode === 'toon';
       for (const node of collected) {
-        const helper = profile.isHelper(node);
+        const helper = profile.isHelper(node, materials);
         const lodProxy = isLodProxyMesh(node);
         node.visible = helper ? false : (lodProxy ? !hasHighDetailBody : true);
         meshItems.push({
@@ -793,69 +851,46 @@ export class ThumbRenderer {
           isLodProxy: lodProxy,
         });
         if (!node.visible) continue;
-        if (useOverlay) {
-          const esMat = profile.overlayMaterials?.(node.material);
-          if (esMat) overlaySources.push({ src: node, mat: esMat });
-        }
-
-        const normalizeOne = raw => {
-          const norm = profile.createMaterial(raw, node.name, helper, materials, shaderMode === 'toon');
-          if (norm.map?.image && (norm.map.image.naturalWidth || norm.map.image.width)) {
-            hasMappedTexture = true;
-          }
-          return norm;
-        };
-
-        node.material = Array.isArray(node.material)
-          ? node.material.map(normalizeOne)
-          : normalizeOne(node.material);
+        const overlay = useOverlay && profile.overlayMaterials?.(node.material, node.name, materials);
+        if (overlay) overlaySources.push({ src: node, mat: overlay });
+        node.material = previewMaterial(profile, node, helper, materials, shaderMode === 'toon', overlay);
+        const list = Array.isArray(node.material) ? node.material : [node.material];
+        if (list.some(m => m.map?.image?.width)) hasMappedTexture = true;
       }
 
       const alignGroup = new THREE.Group();
       alignGroup.add(model);
-      this.scene.add(alignGroup);
-      bindPreviewMeshes(model);
+
+      bindPreviewMeshes(model, profile.rig);
+      alignModelInStage(model, alignGroup);
       const collections = buildMeshCollections(meshItems, model, profile);
       const clip = sanitizeMorphTracks(model.animations?.find(x => x.duration > 0 && x.tracks?.length));
-      const drivenBips = drivenRigs(clip);
-      applyRigVisibility(meshItems, collections, drivenBips);
-      alignModelInStage(model, alignGroup);
-      const heads = prepareRig(model, meshItems);
-      if (shaderMode === 'toon') {
-        for (const item of meshItems) profile.bindHead?.(item.node.material, heads.get(item.ownerRig));
-        await profile.loadMaps?.(meshItems.filter(item => item.node.visible).map(item => item.node.material), textures, new Map());
-      }
+      const driven = (profile.rig || defaultRig).drivenRigs(clip);
+      applyRigVisibility(meshItems, collections, driven);
+      const heads = bindRig(model, meshItems, profile, node => node.material);
+      const height = Math.max(computeBodyBounds(model).box.getSize(new THREE.Vector3()).y, 0.5);
       if (clip) {
-        const pos = new THREE.Vector3();
-        const height = heads.get(profile.roots[0])?.getWorldPosition(pos).y * 1.23 || 1.6;
         mixer = new THREE.AnimationMixer(model);
         mixer.clipAction(clip).play();
         mixer.setTime(Math.min(0.25, clip.duration * 0.15));
         alignGroup.updateMatrixWorld(true);
-        syncStowedMeshes(model, meshItems, heads, height, profile.checkStage && drivenBips.size > 0, pos);
       }
+      const pos = new THREE.Vector3();
+      const headHeight = heads.get(profile.roots[0])?.getWorldPosition(pos).y;
+      syncStowedMeshes(model, meshItems, heads, headHeight > 0.3 ? Math.min(height, headHeight * 1.23) : height,
+        checkStage(profile, driven, heads), pos, profile.rig);
       for (const { src, mat } of overlaySources) {
-        let esNode;
-        if (src.isSkinnedMesh && src.skeleton) {
-          esNode = new THREE.SkinnedMesh(src.geometry, mat);
-          esNode.bind(src.skeleton, src.bindMatrix);
-          esNode.bindMode = src.bindMode;
-          if (src.bindMatrixInverse && esNode.bindMatrixInverse) {
-            esNode.bindMatrixInverse.copy(src.bindMatrixInverse);
-          }
-          if (src.morphTargetInfluences) esNode.morphTargetInfluences = src.morphTargetInfluences;
-        } else {
-          esNode = new THREE.Mesh(src.geometry, mat);
-        }
-        esNode.position.copy(src.position);
-        esNode.quaternion.copy(src.quaternion);
-        esNode.scale.copy(src.scale);
-        esNode.frustumCulled = false;
-        esNode.renderOrder = 2;
-        esNode.visible = src.visible;
-        esNode.userData.isOutline = true;
-        (src.parent || model).add(esNode);
+        attachCloneOverlay(src, mat, '__eye_shadow', 2).visible = src.visible;
       }
+      if (shaderMode === 'toon') {
+        await loadSurfaceMaps(profile, meshItems, node => node.material, textures, new Map(), current,
+          textureUploader(this.renderer, current));
+        if (!current()) return null;
+        if (outline) {
+          for (const item of meshItems) if (item.visible) attachOutline(item, item.node.material, profile, height);
+        }
+      }
+      this.scene.add(alignGroup);
       const shot = computePortraitShot(alignGroup, this.width / this.height, 'side34');
       this.camera.aspect = this.width / this.height;
       this.camera.near = shot.near;
@@ -880,6 +915,7 @@ export class ThumbRenderer {
   }
 
   dispose() {
+    this.serial++;
     this.renderer.dispose();
   }
 }
@@ -1074,11 +1110,13 @@ export class ModelViewer {
     if (this.backdropKey === 'stage') {
       const profile = rendererFor(this.adapterId);
       this._stageBgTex = createStageBgCanvasTexture(profile.drawStage);
+      if (this._stageBgTex) profile.fitStage?.(this._stageBgTex, this.camera.aspect);
       this.scene.background = this._stageBgTex || new THREE.Color(profile.stageColor || preset.bg);
       this.floor.visible = false;
       this.stageFloor = profile.createFloor?.() || null;
       if (this.stageFloor) {
         this.stageFloor.position.copy(oldPos);
+        if (this.model) profile.placeFloor?.(this.stageFloor, computeBodyBounds(this.model).box, this.model);
         this.scene.add(this.stageFloor);
       }
     } else {
@@ -2093,6 +2131,7 @@ export class ModelViewer {
     if (!w || !h) return;
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
+    if (this._stageBgTex) rendererFor(this.adapterId).fitStage?.(this._stageBgTex, this.camera.aspect);
     this.camera.updateProjectionMatrix();
   }
 
@@ -2255,20 +2294,7 @@ export class ModelViewer {
       if (this.backdropKey === 'stage') this.setBackdrop('stage', adapterId);
     }
 
-    const collected = [];
-    model.traverse(node => {
-      if (node.isLight || node.isCamera) {
-        node.visible = false;
-        return;
-      }
-      if (!node.isMesh) return;
-      collected.push(node);
-    });
-
-    const hasHighDetailBody = collected.some(node => {
-      if (profile.isHelper(node) || isLodProxyMesh(node)) return false;
-      return /(?:body|cloth|dress|hair|skirt|coat|torso)/i.test(node.name || '');
-    });
+    const { collected, hasHighDetailBody } = collectMeshes(model, profile, materials);
     // 部分 UI 预制体只有话筒等道具，不能代替当前外观的角色模型。
     if (showcasePose && !collected.some(n => n.isSkinnedMesh && !profile.isHelper(n)
         && !isLodProxyMesh(n) && /body|face|hair|head|torso/i.test(n.name))) {
@@ -2279,20 +2305,16 @@ export class ModelViewer {
 
     // 默认仅关闭辅助投影/遮罩网格与低模代理，其余本体部件全部原生展示
     let meshIndex = 0;
-    const sourceMaterials = new Map();
+    const overlays = new Map();
     for (const node of collected) {
-      const helper = profile.isHelper(node);
+      const helper = profile.isHelper(node, materials);
       const lodProxy = isLodProxyMesh(node);
       const defaultVisible = helper ? false : (lodProxy ? !hasHighDetailBody : true);
       node.visible = defaultVisible;
-      sourceMaterials.set(node, node.material);
-
-      const makeMaterial = gameStyle => {
-        const create = source => profile.createMaterial(source, node.name, helper, materials, gameStyle);
-        return Array.isArray(node.material) ? node.material.map(create) : create(node.material);
-      };
-      const rawMat = makeMaterial(false);
-      const toonMat = makeMaterial(true);
+      const overlay = profile.overlayMaterials?.(node.material, node.name, materials);
+      if (overlay) overlays.set(node, overlay);
+      const rawMat = previewMaterial(profile, node, helper, materials, false, overlay);
+      const toonMat = previewMaterial(profile, node, helper, materials, true, overlay);
 
       this.rawMaterials.set(node, rawMat);
       this.toonMaterials.set(node, toonMat);
@@ -2328,44 +2350,17 @@ export class ModelViewer {
     this.stageAlignGroup.quaternion.identity();
     this.stageAlignGroup.scale.set(1, 1, 1);
     this.stageAlignGroup.add(model);
-    bindPreviewMeshes(model);
+    bindPreviewMeshes(model, profile.rig);
     alignModelInStage(model, this.stageAlignGroup);
     this.collections = buildMeshCollections(this.meshItems, model, profile, layerNames);
-    this.rigBindings = indexRigBindings(model, this.meshItems);
-    this.rigHeads = prepareRig(model, this.meshItems);
-    if (profile.bindHead) {
-      for (const item of this.meshItems) profile.bindHead?.(this.toonMaterials.get(item.node), this.rigHeads.get(item.ownerRig));
+    this.rigBindings = indexRigBindings(model, this.meshItems, profile.rig);
+    const toon = node => this.toonMaterials.get(node);
+    this.rigHeads = bindRig(model, this.meshItems, profile, toon);
+    this.surfacePass = profile.createSurfacePass?.(this.meshItems, this.rigHeads, toon);
+    for (const [key, head] of this.rigHeads) {
+      const eyes = (profile.rig || defaultRig).findEyes(model, key, head);
+      if (eyes) this.eyePairs.set(key, eyes);
     }
-    this.surfacePass = profile.createSurfacePass?.(this.meshItems, this.rigHeads, node => this.toonMaterials.get(node));
-    for (const [rig, head] of this.rigHeads) {
-      const left = head.children.find(b => /_L_Eye$/i.test(b.name));
-      const right = head.children.find(b => /_R_Eye$/i.test(b.name));
-      if (left && right) this.eyePairs.set(rig, { left, right });
-    }
-
-    const attachCloneOverlay = (src, mat, suffix, renderOrder = 0) => {
-      let overlay;
-      if (src.isSkinnedMesh && src.skeleton) {
-        overlay = new THREE.SkinnedMesh(src.geometry, mat);
-        overlay.bind(src.skeleton, src.bindMatrix);
-        overlay.bindMode = src.bindMode;
-        if (src.bindMatrixInverse && overlay.bindMatrixInverse) {
-          overlay.bindMatrixInverse.copy(src.bindMatrixInverse);
-        }
-        if (src.morphTargetInfluences) overlay.morphTargetInfluences = src.morphTargetInfluences;
-      } else {
-        overlay = new THREE.Mesh(src.geometry, mat);
-      }
-      overlay.userData.isOutline = true;
-      overlay.name = `${src.name || 'mesh'}${suffix}`;
-      overlay.position.copy(src.position);
-      overlay.quaternion.copy(src.quaternion);
-      overlay.scale.copy(src.scale);
-      overlay.frustumCulled = false;
-      if (renderOrder) overlay.renderOrder = renderOrder;
-      (src.parent || model).add(overlay);
-      return overlay;
-    };
 
     const { box } = computeBodyBounds(model);
     const height = Math.max(box.getSize(new THREE.Vector3()).y, 0.5);
@@ -2376,7 +2371,7 @@ export class ModelViewer {
     for (const item of this.meshItems) {
       const src = item.node;
       // 可选材质叠层与对应网格共用骨架和可见性。
-      const overlayMat = profile.overlayMaterials?.(sourceMaterials.get(src));
+      const overlayMat = overlays.get(src);
       if (overlayMat) {
         this.materialOverlays.set(src, attachCloneOverlay(src, overlayMat, '__eye_shadow', 2));
       }
@@ -2385,16 +2380,8 @@ export class ModelViewer {
       // 2) 白模+线框叠加层
       this.wireframeOverlays.set(src, attachCloneOverlay(src, this.clayWireMaterial, '__wire_overlay', 1));
 
-      if (/eye|lash|brow|sticker/i.test(item.name)) continue;
-      const srcToon = this.toonMaterials.get(src);
-      if (!srcToon) continue;
-      const isFaceMesh = /(?:face)(?:$|_|[0-9])/i.test(item.name);
-      const width = isFaceMesh ? height * 0.00065 : height * 0.0014;
-      const outline = profile.outlineMaterial || createMToonOutlineMaterial;
-      const outMat = Array.isArray(srcToon)
-        ? srcToon.map(m => outline(m, width, isFaceMesh))
-        : outline(srcToon, width, isFaceMesh);
-      this.outlineMeshes.set(src, attachCloneOverlay(src, outMat, '__outline', 0));
+      const outline = attachOutline(item, this.toonMaterials.get(src), profile, height);
+      if (outline) this.outlineMeshes.set(src, outline);
     }
 
     this.setRenderMode(this.renderMode);
@@ -2439,18 +2426,19 @@ export class ModelViewer {
   // 遮罩和法线只用于风格化渲染。打开隐藏图层时再补它独有的图集。
   loadVisibleMaps(mode = this.renderMode, upload = null) {
     if (!this.model || mode !== 'toon' || !this.previewTextures.length) return;
-    const { loadMaps } = rendererFor(this.adapterId);
-    if (!loadMaps) return;
+    const profile = rendererFor(this.adapterId);
+    if (!profile.loadMaps) return;
     const version = this.serial;
-    const visible = this.meshItems.filter(item => item.node.visible).map(item => this.toonMaterials.get(item.node));
     const current = () => version === this.serial;
-    return loadMaps(visible, this.previewTextures, this.materialTextures, current,
+    return loadSurfaceMaps(profile, this.meshItems, node => this.toonMaterials.get(node),
+      this.previewTextures, this.materialTextures, current,
       upload || textureUploader(this.renderer, current, true));
   }
 
   _syncStowedMeshes() {
-    const checkStage = rendererFor(this.adapterId).checkStage && this.activeClipTrackRoots.size > 0;
-    if (syncStowedMeshes(this.model, this.meshItems, this.rigHeads, this.modelHeight, checkStage, this.tmpRootPos)) {
+    const profile = rendererFor(this.adapterId);
+    const check = checkStage(profile, this.activeClipTrackRoots, this.rigHeads);
+    if (syncStowedMeshes(this.model, this.meshItems, this.rigHeads, this.modelHeight, check, this.tmpRootPos, profile.rig)) {
       this._syncOutlineVisibility();
       this.onVisibilityChanged?.();
     }
@@ -2491,7 +2479,7 @@ export class ModelViewer {
   }
 
   _syncClipRigs(clip) {
-    this.activeClipTrackRoots = drivenRigs(clip);
+    this.activeClipTrackRoots = (rendererFor(this.adapterId).rig || defaultRig).drivenRigs(clip);
     if (this.rigHeads.size > 1) {
       const primary = this.collections.find(c => c.bipName && this.activeClipTrackRoots.has(c.bipName));
       this.rootBone = primary?.rigGroup?.children[0] || findPrimaryRootBone(this.model, rendererFor(this.adapterId));
@@ -2552,7 +2540,7 @@ export class ModelViewer {
       for (const track of action.getClip().tracks) occupied.add(track.name);
     }
     // 主动作可能只驱动同行者骨骼。此时仅补同一骨架缺失的表情，不重复绑定姿态。
-    const tracks = overlayTracks(clip, key, this.rigBindings, occupied, driven);
+    const tracks = overlayTracks(clip, key, this.rigBindings, occupied, driven, rendererFor(this.adapterId).rig);
     if (!tracks.length) return false;
     const overlay = new THREE.AnimationClip(`overlay_${key}`, clip.duration, tracks);
     this.companionActions.set(key, this.mixer.clipAction(overlay).play());
@@ -2714,7 +2702,7 @@ export class ModelViewer {
 
     const restCoords = new Map();
     const candidates = [];
-    for (const rootName of ['Root', 'Bone_Root']) {
+    for (const rootName of (rendererFor(this.adapterId).rig || defaultRig).motionRoots) {
       const node = this.model.getObjectByName(rootName);
       if (node && (!this.rootBone || isAncestorNode(node, this.rootBone))) {
         candidates.push(node);
@@ -2863,7 +2851,7 @@ export class ModelViewer {
     } else if (preset === 'bottom') {
       offset = new THREE.Vector3(0, -baseDist * 1.05, baseDist * 0.08);
     } else if (preset === 'face') {
-      const face = computeFaceTarget(this.model, box);
+      const face = computeFaceTarget(this.model, box, this.rigHeads, rendererFor(this.adapterId).rig);
       target = face.center;
       offset = new THREE.Vector3(0, face.dist * 0.02, face.dist);
     }
@@ -2883,6 +2871,7 @@ export class ModelViewer {
     }
     if (this.stageFloor) {
       this.stageFloor.position.set(center.x, Math.min(0, box.min.y) - 0.015, center.z);
+      rendererFor(this.adapterId).placeFloor?.(this.stageFloor, box, this.model);
     }
     this.controls.update();
     this.draw();

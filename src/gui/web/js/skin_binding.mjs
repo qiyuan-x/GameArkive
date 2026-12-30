@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { rigOf } from './rig_binding.mjs';
+import { defaultRig } from './rig_binding.mjs';
 
 const _pos = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
@@ -10,7 +10,7 @@ const _bindQuat = new THREE.Quaternion();
 const _bindScale = new THREE.Vector3();
 const _bindMat = new THREE.Matrix4();
 
-function repairPermutedBones(bones, boneInverses) {
+function repairPermutedBones(bones, boneInverses, strategy) {
   const n = bones.length;
   if (n < 2) return;
 
@@ -47,7 +47,7 @@ function repairPermutedBones(bones, boneInverses) {
   if (mismatched.length < 2) return;
 
   // 仅当同一网格内存在多个骨骼的绑定矩阵彼此精准一一对应（如索引整体错位）时，才还原其真实骨骼映射
-  const rigs = bones.map(rigOf);
+  const rigs = bones.map(strategy.rigOf);
   const candidates = [];
   for (const i of mismatched) {
     if (!bindPos[i] || !bindQuat[i]) continue;
@@ -96,7 +96,7 @@ function repairPermutedBones(bones, boneInverses) {
 // while repairing permuted bone arrays (e.g. shifted m_Bones vs m_BindPose)
 // and degenerate hidden bones whose bind-pose scale (e.g. 0.005) mismatches
 // the node's rest scale (1.0).
-export function bindPreviewMeshes(model) {
+export function bindPreviewMeshes(model, strategy = defaultRig) {
   // 切换模型后，舞台可能仍缓存上一角色的世界矩阵。绑定前先刷新父级。
   model.parent?.updateWorldMatrix(true, false);
   model.updateMatrixWorld(true);
@@ -104,7 +104,7 @@ export function bindPreviewMeshes(model) {
     if (mesh.isSkinnedMesh && mesh.skeleton) {
       const { bones, boneInverses } = mesh.skeleton;
       if (bones && boneInverses && bones.length === boneInverses.length) {
-        repairPermutedBones(bones, boneInverses);
+        repairPermutedBones(bones, boneInverses, strategy);
         for (let i = 0; i < bones.length; i++) {
           const bone = bones[i];
           const inv = boneInverses[i];

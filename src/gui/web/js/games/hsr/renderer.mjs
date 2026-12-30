@@ -1,80 +1,159 @@
 import * as THREE from 'three';
-import { isHelperMesh, surfaceOptions, toonMaterial } from '../../preview_materials.mjs';
+import { loadAtlas, surfaceOptions } from '../../preview_materials.mjs';
+import { classifyPart } from './rig.mjs';
+import { stylized } from './surfaces.mjs';
 
-export { drawStage, createFloor } from './stage.mjs';
-export const roots = ['Root_M'];
+export { rig, isHelper } from './rig.mjs';
+export { outlineMaterial } from './surfaces.mjs';
+export { drawStage, createFloor, placeFloor, fitStage } from './stage.mjs';
+export const roots = ['Root_M', 'Main'];
+export const checkStage = true;
 export const stageColor = '#131932';
 
-const HELPER_RE = /hairshadow|eyeshadow|shadowmask|outline|collider|hitbox|(?:^|_)(?:fx|eff)(?:_|$)|(?:^|_)effect$|projection|^(?:mat_)?face_?mask(?:_\d+)?$/i;
-const BLEND_RE = /(?:^|_)(?:t|trans|transparent|alpha|glass)(?:_|$)/i;
+const factors = [
+  THREE.ZeroFactor, THREE.OneFactor, THREE.DstColorFactor, THREE.SrcColorFactor,
+  THREE.OneMinusDstColorFactor, THREE.SrcAlphaFactor, THREE.OneMinusSrcColorFactor,
+  THREE.DstAlphaFactor, THREE.OneMinusDstAlphaFactor, THREE.SrcAlphaSaturateFactor,
+  THREE.OneMinusSrcAlphaFactor,
+];
 
-function partKind(mesh, material) {
-  const name = `${mesh} ${material}`;
-  if (/eye|iris|pupil|lash|brow/i.test(name)) return 'eye';
-  if (/face|mouth|tooth|teeth|blush/i.test(name)) return 'face';
-  const hair = /hair|bangs|braid|ponytail/i.test(name);
-  if (hair) return 'hair';
-  if (/weapon|gun|sword|blade|cannon|floater|wing|shield|metal|armor/i.test(name)) return 'metal';
-  return 'body';
+function blending(source, props, kind) {
+  if (props._AlphaClip === 1) return false;
+  if (props._SrcBlend != null && props._DstBlend != null) {
+    return props._SrcBlend !== 1 || props._DstBlend !== 0;
+  }
+  if (props._Surface != null || props._UseAlpha != null) return props._Surface === 1 || props._UseAlpha === 1;
+  // CharacterBase 常常只保存 _DstBlend=1；底色 A 是效果遮罩，不能当透明度。
+  if (/CharacterBase$|CharacterFace$|CharacterHair$/i.test(props.shader)) return false;
+  return kind === 'eyeSpecular' || /CharacterTransparent$/i.test(props.shader)
+    || /(?:^|_)(?:t|trans|transparent|alpha|glass)(?:_|$)/i.test(source?.name)
+    || Boolean(source?.transparent || source?.alphaMap);
 }
 
-const GAME_LIGHT = `
-  uniform vec3 shadowTint;
-  uniform vec4 response; // 阴影分界、过渡宽度、发丝高光、金属高光
-  vec3 gameLight(vec3 base, vec3 n, vec3 positionVS, vec2 uv) {
-    vec3 viewDir = normalize(-positionVS);
-    vec3 key = normalize(vec3(-0.42, 0.68, 0.60));
-    float nl = dot(n, key);
-    float light = smoothstep(response.x - response.y, response.x + response.y, nl);
-    vec3 color = base * mix(shadowTint, vec3(1.03, 1.01, 1.0), light);
-    vec3 halfDir = normalize(key + viewDir);
-    float shine = smoothstep(0.945, 0.98, dot(n, halfDir)) * response.w;
-    float strand = 1.0 - smoothstep(0.02, 0.09, abs(n.y - halfDir.y));
-    shine += strand * response.z * smoothstep(0.2, 0.7, nl);
-    float edge = 1.0 - smoothstep(0.06, 0.32, abs(dot(n, viewDir)));
-    float rim = edge * smoothstep(-0.2, 0.65, n.y - n.x * 0.5);
-    return color + (base + 0.18) * (shine + rim * vec3(0.11, 0.15, 0.22));
-  }
-`;
+function eyeShadow(options, props) {
+  const rgba = props._EyeShadowColor || [0.68, 0.70, 0.80, 0.76];
+  // 共用 Face 网格的子材质和独立眼影都只画一次透明乘色，不用整脸再叠一层。
+  const mat = new THREE.MeshBasicMaterial({
+    ...options, color: new THREE.Color().fromArray(rgba), opacity: rgba[3] ?? 1,
+    transparent: true, depthWrite: false, alphaTest: 0, alphaMap: null,
+    blending: THREE.MultiplyBlending, premultipliedAlpha: true,
+    polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+  });
+  mat.onBeforeCompile = shader => {
+    shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `
+      outgoingLight = mix(vec3(1.0), outgoingLight, diffuseColor.a);
+      diffuseColor.a = 1.0;
+      #include <opaque_fragment>`);
+  };
+  return mat;
+}
 
-const RESPONSE = {
-  face: [-0.32, 0.28, 0, 0],
-  hair: [0.10, 0.07, 0.14, 0.04],
-  body: [0.08, 0.07, 0, 0.015],
-  metal: [0.16, 0.04, 0, 0.38],
-};
+// 按原 submesh 索引单独提交眼影；透明眼球高光与身体的深度写不受影响。
+export function overlayMaterials(source, meshName, materials) {
+  const isShadow = m => classifyPart(meshName, m?.name, materials?.[m?.name]?.shader) === 'eyeShadow';
+  const list = Array.isArray(source) ? source : [source];
+  if (!list.some(isShadow)) return null;
+  const create = m => isShadow(m) ? createMaterial(m, meshName, false, materials, false)
+    : new THREE.MeshBasicMaterial({ visible: false });
+  return Array.isArray(source) ? list.map(create) : create(source);
+}
 
-export const isHelper = node => isHelperMesh(node, HELPER_RE);
-
-export function createMaterial(source, meshName, helper, materials, gameStyle) {
+export function createMaterial(source, meshName, helper, materials, gameStyle, overlay) {
   const name = source?.name || '';
   const props = materials?.[name] || {};
-  const map = source?.map;
-  // 星铁眼影与脸共用网格，在贴图与风格化渲染下均显示正片叠底阴影。
-  if (!map && /eyeshadow/i.test(name)) {
-    const rgba = props._EyeShadowColor;
-    const color = new THREE.Color();
-    if (rgba) color.lerp(new THREE.Color().fromArray(rgba), rgba[3]);
-    return new THREE.MeshBasicMaterial({
-      name, visible: Boolean(rgba), color, transparent: true,
-      depthWrite: false, blending: THREE.MultiplyBlending, premultipliedAlpha: true,
-    });
+  const kind = classifyPart(meshName, name, props.shader);
+  const blend = helper || blending(source, props, kind);
+  const options = surfaceOptions(source, props, {
+    aux: helper, blend, hair: kind === 'hair', lash: /lash|brow/i.test(name),
+  });
+  if (kind === 'eyeShadow') return overlay ? new THREE.MeshBasicMaterial({ visible: false }) : eyeShadow(options, props);
+  if (!blend) options.alphaMap = null;
+  if (props._AlphaClip === 1) options.alphaTest = props._Cutoff ?? props._AlphaCutoff ?? props._AlphaTestThreshold ?? 0.5;
+  if (props._ZWrite != null) options.depthWrite = props._ZWrite !== 0;
+  else if (/CharacterBase$/i.test(props.shader)) options.depthWrite = true;
+  if (blend && props._SrcBlend != null && props._DstBlend != null) {
+    options.blending = THREE.CustomBlending;
+    options.blendSrc = factors[props._SrcBlend] ?? THREE.SrcAlphaFactor;
+    options.blendDst = factors[props._DstBlend] ?? THREE.OneMinusSrcAlphaFactor;
+    options.premultipliedAlpha = props._SrcBlend === 1;
   }
+  if (!gameStyle || helper || kind === 'eye' || kind === 'eyeSpecular') return new THREE.MeshBasicMaterial(options);
+  const mat = stylized(options, kind, props);
+  if (/^glass(?:es)?$/i.test(meshName)) mat.outlineWidth = 0;
+  return mat;
+}
 
-  const kind = partKind(meshName, name);
-  const aux = helper || HELPER_RE.test(name);
-  const blend = aux || props._Surface === 1 || props._UseAlpha === 1 ||
-    BLEND_RE.test(name) || Boolean(source?.transparent || source?.alphaMap);
-  const lash = /lash|brow/i.test(name) || /lash|brow/i.test(meshName);
-  const options = surfaceOptions(source, props, { aux, blend, lash, hair: kind === 'hair' });
-  if (!gameStyle || kind === 'eye' || aux) return new THREE.MeshBasicMaterial(options);
-  const shadow = props._ShadowColor;
-  const tint = kind === 'face' ? new THREE.Color(0.87, 0.67, 0.67) : new THREE.Color(0.51, 0.49, 0.62);
-  if (shadow?.length >= 3) {
-    tint.lerp(new THREE.Color().fromArray(shadow), 0.72);
+export function bindHead(materials, head) {
+  if (!head) return;
+  const inverse = head.matrixWorld.clone().invert();
+  const up = new THREE.Vector3(0, 1, 0).transformDirection(inverse);
+  const front = new THREE.Vector3(0, 0, 1).transformDirection(inverse);
+  for (const mat of Array.isArray(materials) ? materials : [materials]) {
+    // 镜像骨架的反射发生在蒙皮内部，WebGL 看不到网格矩阵的负行列式。
+    if (mat?.hsr && head.name === 'Head_M_Mirror') mat.defines.HSR_MIRROR = 1;
+    if (!mat?.headFrame) continue;
+    const u = mat.headFrame;
+    mat.onBeforeRender = (_, scene, camera) => {
+      const view = camera.matrixWorldInverse;
+      u.hUp.value.copy(up).transformDirection(head.matrixWorld).transformDirection(view);
+      u.hFront.value.copy(front).transformDirection(head.matrixWorld).transformDirection(view);
+      u.hOrigin.value.setFromMatrixPosition(head.matrixWorld).applyMatrix4(view);
+    };
   }
-  return toonMaterial(options, GAME_LIGHT, {
-    shadowTint: { value: tint },
-    response: { value: new THREE.Vector4(...RESPONSE[kind]) },
+}
+
+// 同批按 URL 和采样方式合并，等待整批完成再发布；不把图片缓存在跨模型的全局对象上。
+export async function loadMaps(materials, textures, cache, current = () => true, upload = null) {
+  const urls = new Map(textures.map(t => [t.name, t.url]));
+  const loader = new THREE.TextureLoader();
+  const pending = [];
+  for (const mat of materials.flat()) {
+    for (const channel of mat?.dataMaps || []) {
+      const { file, key, color, ramp } = channel;
+      const url = urls.get(file);
+      if (!url || mat[key]) continue;
+      const flipY = ramp || (mat.map?.flipY ?? true);
+      const id = [color, ramp, key === 'hCap', flipY, url].join(':');
+      if (!cache.has(id)) {
+        const task = loadAtlas(loader, url, flipY).then(async tex => {
+          tex.colorSpace = color ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+          tex.flipY = flipY;
+          if (ramp) {
+            tex.generateMipmaps = false;
+            tex.minFilter = THREE.LinearFilter;
+          } else if (key !== 'hCap') {
+            tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+          }
+          try {
+            if (current()) await upload?.(tex);
+            if (current()) return tex;
+          } catch (err) {
+            tex.dispose();
+            throw err;
+          }
+          tex.dispose();
+          if (cache.get(id) === task) cache.delete(id);
+        }).catch(() => {
+          if (cache.get(id) === task) cache.delete(id);
+        });
+        cache.set(id, task);
+      }
+      // 同一材质重入时，较慢的一批不能盖掉后到的新 URL。
+      channel.pending = cache.get(id);
+      pending.push({ mat, channel, task: channel.pending });
+    }
+  }
+  const loaded = await Promise.all(pending.map(p => p.task));
+  if (!current()) {
+    for (const texture of new Set(loaded)) texture?.dispose();
+    return;
+  }
+  pending.forEach(({ mat, channel, task }, i) => {
+    if (channel.pending !== task) return;
+    channel.pending = null;
+    const { key } = channel;
+    if (!loaded[i] || mat[key]) return;
+    mat[key] = mat.hsr[key].value = loaded[i];
+    mat.hsr[key + 'Ready'].value = true;
   });
 }

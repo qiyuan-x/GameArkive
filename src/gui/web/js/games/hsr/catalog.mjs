@@ -19,6 +19,19 @@ export function variantActions({ shared, own, model }) {
   return fallback ? [fallback, ...own] : own;
 }
 
+export function showcase(entity, model) {
+  if (entity?.section !== 'characters' || !model || model.static_only || model.is_weapon) return null;
+  const rig = model.motion_base || '';
+  const key = (rig ? rig + ':' : '') + (model.variant_key || '');
+  const sc = entity.showcase;
+  const states = sc?.by_variant?.[key]?.states;
+  if (!states) return null;
+  const actions = new Set(entity.actions.filter(a => (a.motion_base || '') === rig).map(a => a.id));
+  const tabs = sc.tabs.filter(t => actions.has(states[t.id]));
+  if (tabs.length < 2) return null;
+  return { mode: 'motion', label: '角色展示', states, tabs, initialTab: tabs[0].id };
+}
+
 export const media = {
   lightcones: { layout: 'cone-grid', open: openCone, close: closeCone, handleKey },
 };

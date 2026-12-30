@@ -56,7 +56,8 @@ function scheduleTexFillPoll(entityId, modelId) {
       if (Array.isArray(res?.textures)) {
         state.textures = res.textures;
         if (state.loadedEntityId === entityId && state.loadedModelId === modelId) {
-          viewer?.updateMaterialMaps?.(state.textures);
+          await viewer?.updateMaterialMaps?.(state.textures);
+          if (!current()) return;
         }
       }
       if (res?.error) throw new Error(res.error);
@@ -211,7 +212,7 @@ function syncShowcaseControls() {
     const active = state.showcaseTab === t.id;
     const b = btn(t.label, () => switchShowcaseTab(t.id), active ? 'dock-btn active' : 'dock-btn');
     b.disabled = state.changing;
-    b.title = state.entity.actions.find(a => a.id === sc.states[sc.poses[t.id]])?.name || t.label;
+    b.title = state.entity.actions.find(a => a.id === sc.states[sc.poses?.[t.id] ?? t.id])?.name || t.label;
     b.setAttribute('role', 'tab');
     b.setAttribute('aria-selected', String(active));
     return b;
@@ -748,12 +749,22 @@ async function showcaseMotion(session, action) {
 
 async function switchShowcaseTab(toTab, { immediate = false } = {}) {
   const sc = currentVariantShowcase();
-  if (!sc || !state.entity || !state.model || !sc.poses[toTab]) return false;
+  if (!sc || !state.entity || !state.model || !sc.tabs.some(t => t.id === toTab)) return false;
 
   if (state.changing || !state.showcaseMode || !showcaseReturn || !viewer?.model) return false;
   const prevPose = state.showcasePose;
   const session = showcaseReturn;
   const previousTab = state.showcaseTab;
+  if (sc.mode === 'motion') {
+    const action = state.entity.actions.find(a => a.id === sc.states[toTab]);
+    if (!action || state.loadedModelId !== state.model.id) return false;
+    state.showcaseTab = toTab;
+    const loaded = await showPreview(action, false, { keepShowcase: true });
+    if (session !== showcaseReturn) return false;
+    if (!loaded) state.showcaseTab = previousTab;
+    syncShowcaseControls();
+    return loaded;
+  }
   const { transAction, loopAction, targetPose, fromTab } = sc.transition(toTab, prevPose, state.entity.actions, state.showcaseTab);
   if (!loopAction) return false;
 
@@ -823,7 +834,7 @@ function leaveShowcase() {
   state.showcaseTab = null;
   state.showcasePose = null;
   if (saved) state.model = saved.model;
-  viewer?.exitShowcaseCamera(false);
+  if (saved?.mode !== 'motion') viewer?.exitShowcaseCamera(false);
   syncShowcaseControls();
   return saved;
 }
@@ -849,15 +860,19 @@ async function toggleShowcaseMode() {
   if (!sc) return;
   setPopover(null);
   const { initialTab } = sc;
-  const { loopAction, targetPose } = sc.transition(initialTab, null, state.entity.actions, null);
-  if (!loopAction) return;
-
-  const primary = primaryModelFor(state.model);
-  const ui = modelById(primary.scene_models?.ui);
-  const saved = { model: state.model, action: state.action, view: viewer.captureView(), motions: new Map() };
+  const saved = { mode: sc.mode, model: state.model, action: state.action, view: viewer.captureView(), motions: new Map() };
   showcaseReturn = saved;
   state.showcaseMode = true;
   state.showcaseTab = initialTab;
+  if (sc.mode === 'motion') {
+    const loaded = await switchShowcaseTab(initialTab);
+    if (!loaded && saved === showcaseReturn) leaveShowcase();
+    return;
+  }
+  const { loopAction, targetPose } = sc.transition(initialTab, null, state.entity.actions, null);
+  if (!loopAction) return leaveShowcase();
+  const primary = primaryModelFor(state.model);
+  const ui = modelById(primary.scene_models?.ui);
   state.showcasePose = targetPose;
   // 只使用当前外观的展示模型。仅含道具或缺失网格时退回同外观常规模型。
   const candidates = sc.camera?.model !== 'primary' && ui && ui.id !== primary.id && ui.variant_key === primary.variant_key
@@ -1184,8 +1199,8 @@ async function syncLayerAnimations(version, action, companionsOnly = false) {
 async function showPreview(action, allTextures = false, { autoCaptureThumb = false, forceReloadModel = false, keepShowcase = false } = {}) {
   if (!state.entity || !state.model) return false;
   if (!keepShowcase && state.showcaseMode) {
-    leaveShowcase();
-    forceReloadModel = true;
+    const saved = leaveShowcase();
+    if (saved?.mode !== 'motion') forceReloadModel = true;
   }
   const version = ++state.revision;
   const reuseLoadedModel = !forceReloadModel
@@ -1219,7 +1234,7 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
     drawActions();
     drawTransport();
     try {
-      const withExpressions = action.id === pickIdleActionForModel(state.model)?.id
+      const withExpressions = keepShowcase || action.id === pickIdleActionForModel(state.model)?.id
         || Boolean(activeCatalog().needsExpressions?.(action));
       const animRes = await api('preview_animation', state.entity.id, state.model.id, action.id, false, withExpressions);
       if (version !== state.revision) return false;
@@ -1331,7 +1346,8 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
     });
     if (version !== state.revision) return false;
     if (!loaded) throw new Error('模型未能加载。');
-    if (initialTextures !== state.textures) viewer.updateMaterialMaps?.(state.textures);
+    if (initialTextures !== state.textures) await viewer.updateMaterialMaps?.(state.textures);
+    if (version !== state.revision) return;
 
     state.loadedEntityId = state.entity.id;
     state.loadedModelId = state.model.id;

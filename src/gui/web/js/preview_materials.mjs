@@ -43,3 +43,19 @@ export function toonMaterial(options, lightSource, uniforms) {
   };
   return mat;
 }
+
+// 分区图保存的是数据。交给浏览器异步解码，不能预乘透明度或改变色域。
+export async function loadAtlas(loader, url, flipY) {
+  // 内嵌图片只能按 img-src 读取，不能走 fetch。
+  if (typeof createImageBitmap !== 'function' || /^(data|blob):/i.test(url)) return loader.loadAsync(url);
+  const response = await fetch(url);
+  if (!response.ok) throw new Error('贴图加载失败');
+  const image = await createImageBitmap(await response.blob(), {
+    imageOrientation: flipY ? 'flipY' : 'none',
+    premultiplyAlpha: 'none', colorSpaceConversion: 'none',
+  });
+  const texture = new THREE.Texture(image);
+  texture.needsUpdate = true;
+  texture.addEventListener('dispose', () => image.close());
+  return texture;
+}

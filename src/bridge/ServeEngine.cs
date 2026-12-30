@@ -212,7 +212,7 @@ internal static partial class ServeEngine
         EmitProgress("读取模型…", 22);
         var plan = DiscoverModel(game, cabIndex, modelPath, modelId, modelOffset, auxOffsets, modelCab, animOnly,
             clipPath, clipId, clipOffset, baseClipPath, baseClipId, baseClipOffset, extraClipRefs, includeShapes, clipCab, baseCab,
-            skipExternalShaders: req.TryGetProperty("skip_external_shaders", out var skipShaders) && skipShaders.GetBoolean());
+            skipExternalShaders: SkipShaderPrograms(game, req));
 
         // 上次预览已经解析出分离表情网格，直接随骨架加载，避免先做一次无网格的转换。
         if (includeShapes && req.TryGetProperty("known_shapes", out var known) && known.GetBoolean())
@@ -329,7 +329,7 @@ internal static partial class ServeEngine
             // 1) 提前收集模型子树使用的全部材质并备份 m_TexEnvs；
             //    在 ModelConverter 构造期间临时清空 m_TexEnvs，跳过其单线程同步 ConvertToStream 转图，
             //    同时完整保留原生 Mesh、Material 与 Submesh->Material 绑定。
-            report.ReadMaterials(curModel, req);
+            report.ReadMaterials(curModel, req, game);
             var usedMats = report.Resolved;
             var savedTexEnvs = new List<(Material mat, List<KeyValuePair<string, UnityTexEnv>> envs)>(usedMats.Count);
             var matByName = new Dictionary<string, Material>(StringComparer.Ordinal);
@@ -723,7 +723,7 @@ internal static partial class ServeEngine
         Directory.CreateDirectory(outDir);
 
         var plan = DiscoverModel(game, cabIndex, modelPath, modelId, modelOffset, auxOffsets, modelCab,
-            skipExternalShaders: req.TryGetProperty("skip_external_shaders", out var skipShaders) && skipShaders.GetBoolean());
+            skipExternalShaders: SkipShaderPrograms(game, req));
         var finalMgr = plan.Load(game, cabIndex);
         try
         {
@@ -731,7 +731,7 @@ internal static partial class ServeEngine
                 ?? throw new InvalidOperationException(WithLoggerHint("资源包中未找到选定模型。"));
 
             var report = new ExportReport(cabIndex, plan.Truncation(req));
-            report.ReadMaterials(model, req);
+            report.ReadMaterials(model, req, game);
             var allTextures = report.Textures;
 
             int skipped = 0;
@@ -918,6 +918,9 @@ internal static partial class ServeEngine
         return names.ToArray();
     }
 
+    private static bool SkipShaderPrograms(Game game, JsonElement req) =>
+        game.Type.IsSRGroup() || req.TryGetProperty("skip_external_shaders", out var skip) && skip.GetBoolean();
+
     private sealed class ExportReport(CabMapLookup index, string? truncated)
     {
         public int Meshes, Skins, Tracks, Unresolved, ExpectedBones, ConvertedBones;
@@ -955,7 +958,7 @@ internal static partial class ServeEngine
                 ConvertedBones < ExpectedBones ? "partial_coverage" : null,
         };
 
-        public void ReadMaterials(GameObject root, JsonElement request)
+        public void ReadMaterials(GameObject root, JsonElement request, Game game)
         {
             LodOnly = true;
             foreach (var renderer in ModelRenderers(root, this))
@@ -977,12 +980,22 @@ internal static partial class ServeEngine
             }
             var slots = ReadNames(request, "texture_slots");
             var properties = ReadNames(request, "material_properties");
+            var shaderNames = game.Type.IsSRGroup()
+                ? SrShaderNames.Read(game, index, Resolved.Where(m => m.m_Shader != null)
+                    .Select(m => (ExternalCab(m.assetsFile, m.m_Shader), m.m_Shader.m_PathID)))
+                : null;
             foreach (var mat in Resolved)
             {
                 var hints = PreviewMaterial(mat, properties);
                 var bindings = new Dictionary<string, object>();
                 hints["_slots"] = bindings;
-                int missing = mat.m_Shader is { m_PathID: not 0 } && !mat.m_Shader.TryGet(out _) ? 1 : 0;
+                int missing = 0;
+                if (mat.m_Shader is { m_PathID: not 0 } ptr && !ptr.TryGet(out _))
+                {
+                    if (shaderNames != null && shaderNames.TryGetValue((ExternalCab(mat.assetsFile, ptr), ptr.m_PathID), out var shader))
+                        hints["shader"] = shader;
+                    else missing++;
+                }
                 if (mat.m_SavedProperties?.m_TexEnvs != null)
                 {
                     foreach (var (slot, env) in mat.m_SavedProperties.m_TexEnvs)
@@ -1000,12 +1013,14 @@ internal static partial class ServeEngine
                         }
                         if (!slots.Contains(slot)) continue;
                         hints[slot] = file;
-                        bindings[slot] = new
+                        var binding = new Dictionary<string, object>
                         {
-                            file,
-                            scale = new[] { env.m_Scale.X, env.m_Scale.Y },
-                            offset = new[] { env.m_Offset.X, env.m_Offset.Y },
+                            ["file"] = file,
+                            ["scale"] = new[] { env.m_Scale.X, env.m_Scale.Y },
+                            ["offset"] = new[] { env.m_Offset.X, env.m_Offset.Y },
                         };
+                        if (ReadSmallFloatTable(tex) is { } values) binding["rgbaHalf"] = values;
+                        bindings[slot] = binding;
                     }
                 }
                 hints["unresolved_refs"] = missing;
@@ -1088,6 +1103,25 @@ internal static partial class ServeEngine
                 if (item.ValueKind == JsonValueKind.String && item.GetString() is string name)
                     names.Add(name);
         return names;
+    }
+
+    // 小型浮点查找表保留原始行序和 HDR 值，不能从 8 位预览 PNG 反推。
+    private static float[]? ReadSmallFloatTable(Texture2D tex)
+    {
+        if (tex.m_TextureFormat != TextureFormat.RGBAHalf ||
+            tex.m_Width is < 1 or > 16 || tex.m_Height is < 1 or > 16) return null;
+        int count = tex.m_Width * tex.m_Height * 4;
+        byte[]? bytes;
+        try { bytes = tex.image_data?.GetData(); }
+        catch (IOException) { return null; }
+        if (bytes == null || bytes.Length < count * 2) return null;
+        var values = new float[count];
+        for (int i = 0; i < count; i++)
+        {
+            values[i] = (float)BitConverter.ToHalf(bytes, i * 2);
+            if (!float.IsFinite(values[i])) return null;
+        }
+        return values;
     }
 
     // FBX 不保留原始着色器的裁剪、混合和阴影参数。只传预览需要的有限值。

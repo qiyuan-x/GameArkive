@@ -175,9 +175,9 @@ internal sealed class CabMapLookup
     /// 在全新 AssetsManager 上一次性加载全部指定 (fullPath, offset) 集合。
     /// </summary>
     public AssetsManager LoadCleanOffsets(Game game, Dictionary<string, HashSet<long>> offsetsByFile,
-        List<string>? wholeFiles = null)
+        List<string>? wholeFiles = null, bool metadataOnly = false)
     {
-        var mgr = new AssetsManager { Game = game, Silent = true, ResolveDependencies = false };
+        var mgr = new AssetsManager { Game = game, Silent = true, SkipProcess = metadataOnly, ResolveDependencies = false };
         // 已通过整包找到的源文件不再使用之前失败的偏移；外部依赖仍按偏移加载。
         var validFiles = wholeFiles?.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
             ?? new List<string>(offsetsByFile.Count);

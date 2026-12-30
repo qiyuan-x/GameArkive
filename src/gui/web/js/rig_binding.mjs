@@ -7,7 +7,8 @@ export function rigOf(node) {
   return '';
 }
 
-export function meshRig(node) {
+export function meshRig(node, strategy = defaultRig) {
+  const { rigOf } = strategy;
   const bones = node.skeleton?.bones;
   if (!bones?.length) return rigOf(node.parent);
   const names = bones.map(rigOf);
@@ -56,11 +57,11 @@ export function setRigVisibility(item, manual) {
 }
 
 // 只取指定骨架的轨道。禁止重复写主动作、共享根和其他角色的节点。
-export function overlayTracks(clip, key, bindings, occupied, expressionsOnly = false) {
+export function overlayTracks(clip, key, bindings, occupied, expressionsOnly = false, strategy = defaultRig) {
   const tracks = [];
   const skin = key === 'skin_overlay';
   // 读取器已经按目标预制体解析轨道。不同 Bip 间不能仅凭同名关节重定向。
-  if (!skin && !drivenRigs(clip).has(key)) return [];
+  if (!skin && !strategy.drivenRigs(clip).has(key)) return [];
   for (const track of clip.tracks) {
     const dot = track.name.indexOf('.');
     if (dot < 1) continue;
@@ -69,18 +70,18 @@ export function overlayTracks(clip, key, bindings, occupied, expressionsOnly = f
     if (expressionsOnly && !name.includes('.morphTargetInfluences[')) continue;
     if (occupied.has(name) || bindings.get(target) == null) continue;
     if (!skin && bindings.get(target) !== key) continue;
-    if (skin && /^(?:Root|Bone_Root|Bip\d+)$/.test(target)) continue;
+    if (skin && strategy.isRoot(target)) continue;
     tracks.push(track);
     occupied.add(name);
   }
   return tracks;
 }
 
-export function indexRigBindings(model, items) {
+export function indexRigBindings(model, items, strategy = defaultRig) {
   const bindings = new Map();
   model.traverse(node => {
     if (!node.name) return;
-    const rig = rigOf(node);
+    const rig = strategy.rigOf(node);
     // FBX 可为同一关节生成多个实例；只有跨骨架同名才存在歧义。
     bindings.set(node.name, bindings.has(node.name) && bindings.get(node.name) !== rig ? null : rig);
   });
@@ -109,22 +110,22 @@ function localChainMaxScale(node, stopRoot) {
   return Math.max(sx, sy, sz);
 }
 
-function controlRoot(bone) {
+function controlRoot(bone, strategy) {
   let root = null;
-  for (let b = bone; b && !RIG_STOP_BONE_RE.test(b.name); b = b.parent) {
-    if (WEAPON_BONE_RE.test(b.name)) root = b;
+  for (let b = bone; b && !strategy.isRoot(b.name); b = b.parent) {
+    if (strategy.isAttachmentBone(b.name)) root = b;
   }
   return root;
 }
 
 // 只有全部有效蒙皮权重都受挂点控制时，才把整个网格视为可收起的道具。
-function attachmentRoots(node) {
+function attachmentRoots(node, strategy) {
   const bones = node.skeleton?.bones;
   if (!bones?.length) {
-    const root = controlRoot(node.parent);
+    const root = controlRoot(node.parent, strategy);
     return root ? [root] : [];
   }
-  const roots = bones.map(controlRoot);
+  const roots = bones.map(b => controlRoot(b, strategy));
   if (!roots.some(Boolean)) return [];
   const { skinIndex, skinWeight } = node.geometry.attributes;
   const used = new Set();
@@ -139,18 +140,18 @@ function attachmentRoots(node) {
   return [...used];
 }
 
-export function prepareRig(model, items) {
+export function prepareRig(model, items, strategy = defaultRig) {
   const heads = new Map();
   for (const item of items) {
-    item.weaponRoots = attachmentRoots(item.node);
+    item.weaponRoots = attachmentRoots(item.node, strategy);
     if (!item.ownerRig || heads.has(item.ownerRig)) continue;
-    const head = model.getObjectByName(item.ownerRig + '_Head') || model.getObjectByName(item.ownerRig + ' Head');
+    const head = strategy.findHead(model, item.ownerRig);
     if (head) heads.set(item.ownerRig, head);
   }
   return heads;
 }
 
-export function syncStowedMeshes(model, items, heads, height, checkStage, scratch) {
+export function syncStowedMeshes(model, items, heads, height, checkStage, scratch, strategy = defaultRig) {
   const parked = new Set();
   const belowStage = -0.05 * height;
   if (checkStage && heads.size > 1) {
@@ -161,10 +162,7 @@ export function syncStowedMeshes(model, items, heads, height, checkStage, scratc
   const isParked = root => {
     if (localChainMaxScale(root, model) < 0.02) return true;
     if (!checkStage) return false;
-    const y = root.getWorldPosition(scratch).y;
-    // 未挂在手上的备用 Prop 会停在根节点的地平面。
-    return y < belowStage || (Math.abs(y) < 0.001 && /^Bip\d+_Prop\d+$/.test(root.name)
-      && /^Bip\d+$/.test(root.parent?.name));
+    return strategy.isParked(root, height, scratch);
   };
   let changed = false;
   for (const item of items) {
@@ -176,3 +174,30 @@ export function syncStowedMeshes(model, items, heads, height, checkStage, scratc
   }
   return changed;
 }
+
+export const defaultRig = {
+  rigOf, drivenRigs,
+  motionRoots: ['Root', 'Bone_Root'],
+  isRoot: name => RIG_STOP_BONE_RE.test(name),
+  isAttachmentBone: name => WEAPON_BONE_RE.test(name),
+  findAnyHead(model) {
+    let head = null;
+    model.traverse(node => {
+      if (!head && /^(?:bip[0-9]+[ _])?head(?:_m)?$/i.test(node.name)) head = node;
+    });
+    return head;
+  },
+  findHead(model, key) {
+    return model.getObjectByName(key + '_Head') || model.getObjectByName(key + ' Head');
+  },
+  findEyes(model, key, head = this.findHead(model, key)) {
+    const left = head?.children.find(b => /_L_Eye$/i.test(b.name));
+    const right = head?.children.find(b => /_R_Eye$/i.test(b.name));
+    return left && right ? { left, right } : null;
+  },
+  isParked(root, height, scratch) {
+    const y = root.getWorldPosition(scratch).y;
+    return y < -0.05 * height || (Math.abs(y) < 0.001 && /^Bip\d+_Prop\d+$/.test(root.name)
+      && /^Bip\d+$/.test(root.parent?.name));
+  },
+};
