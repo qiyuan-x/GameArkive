@@ -1,4 +1,4 @@
-"""《崩坏：星穹铁道》图鉴、其他资源及双轨动画适配。"""
+"""星穹铁道扫描规则、目录分流与图鉴装配。"""
 
 from __future__ import annotations
 
@@ -13,24 +13,16 @@ from games.media import index_images, keep_image, media_item
 from . import catalog as rules
 from .media import build_lightcones
 from . import materials
+# 旧调用方也从 adapter 导入元数据与分组辅助函数。
 from .metadata import (
-    LIGHTCONE_RE,
-    ACTION_GROUPS,
-    action_category,
-    action_label,
-    canonical_code,
-    display_info,
-    enemy_info,
-    enemy_variant,
-    form_name,
-    image_info,
-    is_noise_code,
-    relic_info,
-    relic_set,
-    npc_info,
-    role_body_type,
-    skin_name,
-    variant_label,
+    LIGHTCONE_RE, ACTION_GROUPS, action_category, action_label, canonical_code, display_info,
+    enemy_info, enemy_variant, form_name, image_info, is_noise_code, relic_info, relic_set,
+    npc_info, role_body_type, skin_name, variant_label,
+)
+from .grouping import ATTACHMENT_RE, WEAPON_RE, _character_part, _enemy_kind, build_entity, group_models
+from .motions import (
+    AVATAR_CLIP_RE, BAD_CLIP_TAIL_RE, MONSTER_CLIP_RE, NPC_CLIP_RE, SHARED_BODY_ADV_CLIP_RE, _NON_ASCII_RE,
+    _adv_base, _build_hsr_showcase, _hsr_clip_has_valid_motion, _is_bad_hsr_clip, _pick_hsr_idle, assemble_actions,
 )
 
 
@@ -74,78 +66,10 @@ BAD_MODEL_TAIL_RE = re.compile(
     re.I,
 )
 
-WEAPON_RE = re.compile(r"(?:_|:)(?:weapon\d*|chainsaw|hearsesword)(?:_|$)", re.I)
-ATTACHMENT_RE = re.compile(
-    r"_(?:SundayHand|PolluxHand|DawnsEyeRing|FireProwlerMobius|Limb|Trail|IntensifierBuff\d*|"
-    r"Skin:(?:Hand|_ADV_DrivenBridge))(?:_|$)", re.I,
-)
-
-BAD_CLIP_TAIL_RE = re.compile(
-    r"(?:^|_)(?:camera|cam|fx|eff|vfx|facial|blink|lip|shader|mat|timeline|rimglow|light|"
-    r"empty|zero|tpose|apose|bindpose|additive)(?:$|_)",
-    re.I,
-)
-_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
-
-# 共用体型大世界主骨架动作（54 根躯干/四肢/头部骨骼）：Avatar_Lady_Adv_Ani_StandBy / Avatar_Maid_Adv_Ani_Walk
-SHARED_BODY_ADV_CLIP_RE = re.compile(
-    r"^Avatar_(Lady|Maid|Miss|Girl|Boy|Lad|Male|Kid)_Adv_Ani_(.+)$",
-    re.I,
-)
-AVATAR_CLIP_RE = re.compile(r"^Avatar_([A-Za-z][A-Za-z0-9_]*?)_(\d{2})_(?:(Adv)_)?Ani_(.+)$", re.I)
-MONSTER_CLIP_RE = re.compile(r"^Monster_(?:([A-Za-z0-9]+)_)?([A-Za-z][A-Za-z0-9_]*?)(?:_(\d{2}))?_(?:(Adv)_)?Ani_(.+)$", re.I)
-NPC_CLIP_RE = re.compile(r"^NPC_(?!Avatar_)([A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+){0,2}?)(?:_(\d{2}))?_(?:(Adv)_)?Ani_(.+)$", re.I)
-
 IMAGE_NOISE_RE = re.compile(
     r"^(?:GachaAvatarShow|GachaCardAdd|UI_Avatar_TargetHud|UI_Avatar_UltraMark|CardBg|CardCut|CardBord|SubTabIcon_LightCone_.*_Selected|TabIcon_LightCone_.*_Selected)",
     re.I,
 )
-
-
-def _is_bad_hsr_clip(raw_name: str, tail: str) -> bool:
-    if not raw_name or _NON_ASCII_RE.search(raw_name):
-        return True
-    return bool(BAD_CLIP_TAIL_RE.search(tail))
-
-
-def _hsr_clip_has_valid_motion(entry: dict) -> bool:
-    dur = entry.get("duration")
-    if dur is None:
-        return True
-    if float(dur) <= 0.05:
-        return False
-    if int(entry.get("frames", 0)) <= 3 or int(entry.get("tracks", 0)) <= 0:
-        return False
-    return True
-
-
-def _character_part(raw: str, entry: dict) -> tuple[str, dict]:
-    # 同一实体的不同骨架可以共用 00/01 编号，不能共用动作或体型。
-    code = canonical_code(raw)
-    if code == "Sam":
-        return "Firefly", {**entry, "motion_base": "sam"}
-    if code in ("Firefly", "Cyrene"):
-        return code, {**entry, "motion_base": raw.casefold()}
-    return code, entry
-
-
-def _adv_base(clip: dict, candidates: list[dict]) -> dict | None:
-    # 实包 BeHit 有约 4 帧（60 Hz）的固定差；两段时长各自取整到毫秒。
-    duration = clip.get("duration")
-    if duration is None and "core_bones" not in clip:
-        # 无签名的老索引只允许同体型、同名的老基础片。
-        return next((c for c in candidates if c.get("duration") is None and "core_bones" not in c), None)
-    if duration is None:
-        return None
-    valid = (c for c in candidates if c.get("core_bones", 0) > 0 and c.get("duration") is not None
-             and abs(c["duration"] - duration) <= 0.068)
-    return min(valid, key=lambda c: abs(c["duration"] - duration), default=None)
-
-
-def _enemy_kind(name: str) -> str:
-    if WEAPON_RE.search(name):
-        return "weapon"
-    return "attachment" if ATTACHMENT_RE.search(name) else "actor"
 
 
 def _hsr_data_dir(root: Path) -> Path | None:
@@ -166,80 +90,6 @@ def _game_version(root: Path) -> str:
     except OSError:
         pass
     return ""
-
-
-def _pick_hsr_idle(clips: list[dict], preferred_variant: str = "") -> str:
-    # 完整尾名白名单：攻击、坐姿转场等复合动作不能因含 StandBy 而入选。
-    ranks = ("standby", "standby_01", "idle", "idle_loop", "common_idle", "elfstandby",
-             "teamstandby", "mazestandby", "maze_standby", "standby_loop", "specialstandby",
-             "mazeidle01", "common_idleshow", "idle_show_01", "idleshow", "idleshow01")
-    candidates = []
-    for item in clips:
-        variant = item["variant_key"]
-        if variant and variant != preferred_variant:
-            continue
-        name = item["name"].casefold()
-        tail = name.split("_ani_", 1)[-1]
-        if tail in ranks:
-            candidates.append((variant != preferred_variant, ranks.index(tail),
-                               "_adv_ani_" not in name, item["id"]))
-    return min(candidates)[-1] if candidates else ""
-
-
-def _build_hsr_showcase(clips: list[dict], formatted_models: dict[str, dict]) -> dict | None:
-    """组装星穹铁道角色官方展示动作集（待机 / 展示 1 / 展示 2 / 入队）。"""
-    variants = {(m["motion_base"], m["variant_key"]) for m in formatted_models.values()}
-    by_variant: dict[str, dict] = {}
-    used_tabs: set[str] = set()
-
-    def _pick_by_tails(rig_clips: list[dict], vk: str, exact_tails: tuple[str, ...]) -> str:
-        cands = []
-        for item in rig_clips:
-            item_vk = item.get("variant_key", "")
-            if item_vk and item_vk != vk:
-                continue
-            low = (item.get("name") or "").casefold()
-            tail = low.split("_ani_", 1)[-1] if "_ani_" in low else low
-            if tail not in exact_tails:
-                continue
-            var_pen = 0 if item_vk == vk else 10
-            tail_rank = exact_tails.index(tail)
-            adv_pen = 20 if ("_adv_ani_" in low and not item.get("base_clip")) else 0
-            cands.append((var_pen, adv_pen, tail_rank, item["id"]))
-        cands.sort()
-        return cands[0][3] if cands else ""
-
-    for rig, vk in sorted(variants):
-        rig_clips = [c for c in clips if c["motion_base"] == rig]
-        states: dict[str, str] = {}
-        standby_id = _pick_by_tails(rig_clips, vk, ("standby", "standby_01", "idle", "idle_loop")) or _pick_hsr_idle(rig_clips, vk)
-        if standby_id:
-            states["hsr_standby"] = standby_id
-        show1_id = _pick_by_tails(rig_clips, vk, ("idle_show_01", "idleshow_01", "common_idleshow", "idleshow"))
-        if show1_id and show1_id != standby_id:
-            states["hsr_show1"] = show1_id
-        show2_id = _pick_by_tails(rig_clips, vk, ("idle_show_02", "idleshow_02"))
-        if show2_id and show2_id != show1_id:
-            states["hsr_show2"] = show2_id
-        team_id = _pick_by_tails(rig_clips, vk, ("teamstandby",))
-        if team_id and team_id != standby_id:
-            states["hsr_team"] = team_id
-
-        if len(states) >= 2:
-            key = f"{rig}:{vk}" if rig else vk
-            by_variant[key] = {"states": states, "transitions": {}}
-            used_tabs.update(states.keys())
-
-    if not by_variant:
-        return None
-    tab_defs = [
-        ("hsr_standby", "待机"),
-        ("hsr_show1", "展示 1"),
-        ("hsr_show2", "展示 2"),
-        ("hsr_team", "入队"),
-    ]
-    tabs = [{"id": tid, "label": lbl} for tid, lbl in tab_defs if tid in used_tabs]
-    return {"tabs": tabs, "by_variant": by_variant}
 
 
 class HsrAdapter(GameAdapter):
@@ -477,193 +327,12 @@ class HsrAdapter(GameAdapter):
                 model_groups["npcs"].setdefault(npc_key, []).append((prio, var, "render" if tail.casefold() == "render" else "main", entry))
                 continue
 
-        # 汇总 3D 板块（角色 / NPC / 敌人）
-        for sec_id in ("characters", "npcs", "enemies"):
-            # 分组、动作和实体 ID 使用同一个大小写规则，保留主组的显示名。
-            raw_groups = model_groups[sec_id]
-            names = {}
-            groups = {}
-            sec_clips = {}
-            for key in sorted(raw_groups, key=lambda k: (-len(raw_groups[k]), k)):
-                code = names.setdefault(key.casefold(), key)
-                groups.setdefault(code, []).extend(raw_groups[key])
-            for key, clips in clip_groups[sec_id].items():
-                code = names.get(key.casefold())
-                if code is not None:
-                    sec_clips.setdefault(code, []).extend(clips)
-
-            for gkey, candidates in sorted(groups.items()):
-                by_name: dict[str, tuple[int, str, str, dict]] = {}
-                for prio, var, tag, ent in candidates:
-                    nk = ent["name"].casefold()
-                    prev = by_name.get(nk)
-                    if prev is None or (prio, -int(ent.get("comps", 0))) < (prev[0], -int(prev[3].get("comps", 0))):
-                        by_name[nk] = (prio, var, tag, ent)
-
-                deduped = list(by_name.values())
-                if sec_id == "characters":
-                    # 同一外观已有完整预制体时，不再列出技能道具、镜像和特效节点。
-                    roots: dict[str, set[str]] = {}
-                    for _, var, tag, m in deduped:
-                        if tag in ("main", "render"):
-                            roots.setdefault(m.get("motion_base", ""), set()).add(var)
-                    kept = []
-                    for candidate in deduped:
-                        _, var, tag, m = candidate
-                        variants = roots.get(m.get("motion_base", ""), set())
-                        if tag in ("alt", "bare") and var in variants:
-                            continue
-                        if tag == "bare" and variants and not (skin_name(gkey, var) or form_name(gkey, var)):
-                            continue
-                        kept.append(candidate)
-                    deduped = kept
-                elif any(p <= 1 for p, _, _, _ in deduped):
-                    deduped = [x for x in deduped if x[0] < 3]
-
-                deduped.sort(key=lambda x: (
-                    x[3].get("motion_base") == "sam",
-                    sec_id == "enemies" and _enemy_kind(x[3]["name"]) != "actor",
-                    sec_id == "characters" and x[2] != "main",
-                    x[1] != "00",
-                    x[1],
-                    x[0],
-                    -int(x[3].get("comps", 0)),
-                    x[3]["name"].casefold(),
-                ))
-                if not deduped:
-                    continue
-
-                raw_clips = sec_clips.get(gkey, [])
-                clip_dedup: dict[str, tuple[str, dict]] = {}
-                for c_var, c_ent in raw_clips:
-                    clip_dedup.setdefault(c_ent["name"].casefold(), (c_var, c_ent))
-                unique_clips = list(clip_dedup.values())
-
-                fallback_body = role_body_type(gkey).casefold() if sec_id == "characters" else ""
-
-                actions: dict[str, dict] = {}
-                clip_list_for_idle: list[dict] = []
-                for c_var, c_ent in sorted(unique_clips, key=lambda x: x[1]["name"].casefold()):
-                    cname = c_ent["name"]
-                    low_cn = cname.casefold()
-                    rig = c_ent.get("motion_base", "")
-                    base = None
-                    if sec_id == "characters" and not c_ent.get("core_bones") and "_adv_ani_" in low_cn:
-                        body_type = detected_body_type.get(
-                            rig or gkey, fallback_body if not rig or rig == gkey.casefold() else "")
-                        tail = low_cn.split("_adv_ani_", 1)[1]
-                        base = _adv_base(c_ent, shared_adv_clips.get((body_type, tail), []))
-
-                    if sec_id in ("characters", "npcs") and not c_ent.get("core_bones") and not base:
-                        if c_ent.get("duration") is not None or "core_bones" in c_ent:
-                            continue
-
-                    act = {
-                        **c_ent,
-                        "label": action_label(cname),
-                        "variant": "" if c_var in ("", "00") else c_var,
-                        "variant_key": "" if c_var in ("", "00") else c_var.casefold(),
-                        "motion_base": rig,
-                        "group": action_category(cname),
-                    }
-                    if base:
-                        act["base_clip"] = {
-                            "source": base["source"], "cab": base.get("cab", ""),
-                            "path_id": base["path_id"], "offset": int(base.get("offset", -1)),
-                        }
-                        act["requires_base_clip"] = True
-                    actions[c_ent["id"]] = act
-                    clip_list_for_idle.append(act)
-
-                # 4.8 欢愉根预制体只有空的蒙皮指针。仅复用同性别真实基础网格，保留物理名称和定位。
-                if gkey in ("PlayerBoy", "PlayerGirl") and sec_id == "characters" and not any(
-                        v == "40" for _, v, _, _ in deduped) and any(a["variant"] == "40" for a in actions.values()):
-                    source = next((m for _, v, tag, m in deduped if v == "00" and tag in ("bare", "main")), None)
-                    if source:
-                        shared = {**source, "id": stable_id((source["id"], "40")), "shared_model_id": source["id"]}
-                        deduped.append((3, "40", "shared", shared))
-
-                primary_ent = deduped[0][3]
-                if sec_id == "characters":
-                    short, en, full, localized = display_info(gkey)
-                elif sec_id == "npcs":
-                    short, en, localized = npc_info(gkey)
-                    full = short
-                elif sec_id == "enemies":
-                    short, en, localized = enemy_info(gkey)
-                    full = short
-                else:
-                    short = gkey or primary_ent["name"]
-                    en, full, localized = "", short, False
-
-                formatted_models: dict[str, dict] = {}
-                for idx, (_, var, tag, ent) in enumerate(deduped):
-                    rig = ent.get("motion_base", "")
-                    variant = "" if var == "00" else var
-                    skin = form = ""
-                    kind = "actor"
-                    if sec_id == "characters":
-                        code = "Sam" if rig == "sam" else gkey
-                        skin = skin_name(code, var)
-                        form = form_name(code, var)
-                        if tag == "shared":
-                            form += "（共用基础模型）"
-                        kind = "mech" if rig == "sam" else "form" if form else "actor"
-                        v_label = form if tag == "shared" else variant_label(code, var, tag)
-                    else:
-                        if sec_id == "enemies":
-                            kind = _enemy_kind(ent["name"])
-                            if kind == "actor":
-                                form = enemy_variant(gkey, var)
-                        v_label = form or ("默认外观" if idx == 0 else var or ent["name"])
-                        if kind != "actor":
-                            v_label = ent["name"]
-                    static = kind in ("weapon", "attachment") or tag == "full"
-                    idle = "" if static else _pick_hsr_idle(
-                        [a for a in clip_list_for_idle if a["motion_base"] == rig], variant)
-                    formatted_models[ent["id"]] = {
-                        **ent,
-                        "variant": variant,
-                        "variant_key": variant.casefold(),
-                        "motion_base": rig,
-                        "component_kind": kind,
-                        "static_only": static,
-                        # 静态 NPC 和部件不为读取 Shader 名加载整个共享程序包；仍解析材质和贴图。
-                        "skip_external_shaders": static,
-                        "core_body_paths": rules.CORE_BODY_PATHS if sec_id == "characters" else (),
-                        "variant_label": v_label,
-                        "skin_name": skin,
-                        "form_name": form,
-                        "scene_key": "render" if tag == "render" else "default",
-                        "scene_label": "剧情渲染" if tag == "render" else "常规",
-                        "is_weapon": kind == "weapon",
-                        "label": ent["name"],
-                        "idle_action_id": idle,
-                    }
-
-                showcase = _build_hsr_showcase(clip_list_for_idle, formatted_models) if sec_id == "characters" else None
-                rid = f'{catalog["id"]}:hsr:{sec_id}:{safe_name(gkey).lower()}'
-                entity = AssetEntity(
-                    id=rid,
-                    section=sec_id,
-                    name=short,
-                    english_name=en,
-                    code=gkey,
-                    full_name=full,
-                    has_localized_name=localized,
-                    version=version,
-                    models=formatted_models,
-                    actions=actions,
-                    native=catalog,
-                    thumb_key=f"hsr_{sec_id}_{safe_name(gkey).lower()}",
-                    action_groups=self.action_groups(),
-                    default_model_id=primary_ent["id"],
-                    idle_action_id=formatted_models[primary_ent["id"]]["idle_action_id"],
-                    search_aliases=("萨姆", "Sam") if sec_id == "characters" and gkey == "Firefly" else (),
-                    showcase=showcase,
-                )
-                entities[rid] = entity
-                sections[sec_id].append(entity)
+        for sec_id, gkey, deduped, raw_clips in group_models(model_groups, clip_groups):
+            actions, clip_list_for_idle = assemble_actions(
+                sec_id, gkey, raw_clips, detected_body_type, shared_adv_clips)
+            entity = build_entity(self, catalog, version, sec_id, gkey, deduped, actions, clip_list_for_idle)
+            entities[entity.id] = entity
+            sections[sec_id].append(entity)
 
         sections["characters"].sort(key=lambda r: (not r.has_localized_name, len(r.actions) == 0, -len(r.actions), r.name.casefold()))
         for sec_id in ("npcs", "enemies"):
