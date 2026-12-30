@@ -49,7 +49,10 @@ ACTOR_RE = re.compile(
 )
 
 # 具名 NPC：NPC_Asha_InStore / NPC_Coco / NPC_BigDaddy_UI / NPC_Bringer_UI（排除纯数字路人、广告牌、活动板与邦布）
-NAMED_NPC_RE = re.compile(r"^NPC_(?!Bangboo(?:_|$)|Female_|Male_|Other_|Monster_|Child_Size)([A-Za-z][A-Za-z0-9]*)(?:_(.*))?$", re.I)
+NAMED_NPC_RE = re.compile(
+    r"^NPC_(?!Bangboo(?:_|$)|Female_|Male_|Other_|Monster_|Child_Size)"
+    r"(?:Special_)?([A-Za-z][A-Za-z0-9]*)(?:_(.*))?$", re.I,
+)
 NPC_NOISE_CODE_RE = re.compile(
     r"^(?:Banner|ArcadeBoard|Activity|Domain|Cashier|Board|Sign|Trigger|Volume|Point|Camera|Light|FX|Eff|Prop|Dummy|Test|Temp|Data)",
     re.I,
@@ -61,6 +64,12 @@ NPC_TAIL_NOISE_RE = re.compile(
 
 # 邦布：Bangboo_Amillion001 / NPC_Bangboo_Amillion / Bangboo_AgentGulliver_UI
 BANGBOO_RE = re.compile(r"^(?:NPC_)?Bangboo_([A-Za-z][A-Za-z0-9]*)(?:_(.*))?$", re.I)
+NPC_BANGBOO_CODES = ("miyaboo", "soukaboo", "asaboo")
+# 老索引没有识别这些骨架。仅放行已验证的本体命名，不放行 Funnel、Trap、Horse 等独立副轨。
+LEGACY_BODY_CLIP_RE = re.compile(
+    r"^(?:(?:NPC_)?Bangboo_(?:[A-Za-z0-9]+|RedMoccus_Summon)|NPC_Special_(?:Woof|Hello(?:_NPC)?))_Ani_",
+    re.I,
+)
 BANGBOO_NOISE_TAIL_RE = re.compile(
     r"(?:^|_)(?:ani|cam|camera|lod[1-9]|effect|fx|vfx|collider|hitbox|shadow|mask|outline|root|bone|bip\d+|dummy|temp|pinball|bookemon|rab)(?:_|$)|\s*\(\d+\)$|\s+variant$",
     re.I,
@@ -134,6 +143,28 @@ def _clip_has_valid_motion(entry: dict) -> bool:
     if int(entry.get("frames", 0)) <= 3 or int(entry.get("tracks", 0)) <= 0:
         return False
     return True
+
+
+def _component_kind(name: str) -> str:
+    if re.search(r"_weapon\d*(?:_|$)", name, re.I):
+        return "weapon"
+    if (name.casefold().startswith("bangboo_eousskin_")
+            or re.search(r"_(?:floater\d*|head|funnel|trap|horse|motorcycles)(?:_|$)", name, re.I)):
+        return "attachment"
+    return "actor"
+
+
+def _has_body_motion(clip: dict) -> bool:
+    prefix, marker, _ = clip["name"].casefold().partition("_ani_")
+    if _component_kind(prefix) != "actor":
+        return False
+    if clip.get("duration") is None:
+        return clip.get("core_bones") != 0
+    if int(clip.get("core_bones") or 0) > 0:
+        return True
+    # 已通过时长、帧数和轨道数校验。老索引按本体命名兜底，不伪造 core_bones。
+    return bool(LEGACY_BODY_CLIP_RE.match(clip["name"]) or
+                (marker and prefix.removeprefix("npc_") in NPC_BANGBOO_CODES))
 
 
 def _map_ui_tab_token(tok: str) -> str | None:
@@ -385,13 +416,13 @@ class ZzzAdapter(GameAdapter):
     name = "绝区零"
     bridge_game_type = "ZZZ"
     executable_names = ("ZenlessZoneZero.exe",)
-    scan_scope_deps = {"npcs": ("agents",), "props": ("npcs", "bangboos", "enemies", "wengines")}
+    scan_scope_deps = {"npcs": ("agents",), "bangboos": ("npcs",), "props": ("npcs", "bangboos", "enemies")}
     preview_diffuse_slots = DIFFUSE_SLOTS
     preview_non_diffuse_patterns = NON_DIFFUSE_PATTERNS
     preview_texture_slots = TEXTURE_SLOTS
     preview_material_properties = MATERIAL_PROPERTIES
     default_shader = "toon"
-    catalog_salt = "v2"
+    catalog_salt = "v3"
 
     def companion_action(self, entity: AssetEntity, model: dict, entities: dict[str, AssetEntity],
                          code: str, action_name: str) -> tuple[dict, bool] | None:
@@ -499,7 +530,7 @@ class ZzzAdapter(GameAdapter):
             base_role, _ = split_role_and_skin(raw_key)
             if base_role:
                 keys.add(base_role.lower())
-        return keys
+        return keys.difference(rules.AUX_IGNORED_KEYS)
 
     def _collect_aux_cabs(self, catalog: dict, keys) -> tuple:
         aux_map = catalog.get("aux_cabs") or {}
@@ -509,7 +540,7 @@ class ZzzAdapter(GameAdapter):
         seen = set()
         for key in sorted(keys):
             k_low = (key or "").lower()
-            if not k_low:
+            if not k_low or k_low in rules.AUX_IGNORED_KEYS:
                 continue
             for item in aux_map.get(k_low, ()):
                 pair = (item["source"], int(item["offset"]))
@@ -518,6 +549,51 @@ class ZzzAdapter(GameAdapter):
                     result.append(item)
         result.sort(key=lambda c: (int(c.get("rank", 1)), source_order(c)))
         return tuple(result)
+
+    def _simple_models(self, catalog: dict, candidates: list[dict], code: str, prefix: str,
+                       aux_keys: set[str], idle_id: str, is_prop: bool) -> dict[str, dict]:
+        """先区分本体与独立部件，再按名称择优；不按数量丢弃外观。"""
+        stem = re.compile(prefix + re.escape(code) + r"_?", re.I)
+
+        def rank(item: dict) -> tuple:
+            name = item["name"].casefold()
+            tail = stem.sub("", name)
+            return (
+                item["static_only"], name.endswith(("_ld", "_lod")),
+                tail not in ("", "001"), name.startswith("npc_bangboo_"),
+                tail not in ("avatar", "npc"), name.endswith("_ui"),
+                -int(item.get("comps", 0)), "Persistent/" not in item["source"], len(name), name,
+            )
+
+        classified = []
+        for item in candidates:
+            kind = _component_kind(item["name"])
+            if is_prop and kind == "actor":
+                kind = "prop"
+            classified.append({**item, "component_kind": kind, "is_weapon": kind == "weapon",
+                               "static_only": kind != "actor"})
+
+        models = {}
+        seen = set()
+        for item in sorted(classified, key=rank):
+            name = item["name"]
+            if name.casefold() in seen:
+                continue
+            seen.add(name.casefold())
+            tail = stem.sub("", name).strip("_")
+            scene_key, scene_label = model_scene_info(name)
+            models[item["id"]] = {
+                **item,
+                "variant": item.get("variant", ""),
+                "variant_key": tail.casefold(),
+                "variant_label": tail or ("默认外观" if not models else name),
+                "scene_key": scene_key,
+                "scene_label": scene_label,
+                "idle_action_id": "" if item["static_only"] else idle_id,
+                "aux_cabs": self._collect_aux_cabs(catalog, aux_keys.union(item.get("mesh_keys", ()))),
+                "label": name,
+            }
+        return models
 
     def build_library(self, catalog: dict) -> LibrarySnapshot:
         entities: dict[str, AssetEntity] = {}
@@ -532,10 +608,10 @@ class ZzzAdapter(GameAdapter):
         image_seen: dict[str, dict] = {}
         drives_seen: dict[str, dict] = {}
 
-        # 分离网格可能与模型不同名。先核实依赖，再做去重、外观选择和数量截断。
+        # 分离网格可能与模型不同名。先核实依赖，再做去重和外观选择。
         # 只有骨架（rank 1）或低模（rank 2）不能补全空引用；跨包直连或未知布局不走此筛选。
         mesh_keys = {k for k, refs in catalog.get("aux_cabs", {}).items()
-                     if any(ref.get("rank") == 0 for ref in refs)}
+                     if k not in rules.AUX_IGNORED_KEYS and any(ref.get("rank") == 0 for ref in refs)}
         for entry in self.ordered_entries(catalog):
             if entry.get("needs_mesh") and mesh_keys.isdisjoint(entry.get("mesh_keys", ())):
                 continue
@@ -579,6 +655,9 @@ class ZzzAdapter(GameAdapter):
                     continue
                 raw_bb = m_bb.group(1)
                 bb_code = re.sub(r"001$", "", raw_bb) or raw_bb
+                # 三个编号是同一士兵的动作组（均匹配 42 条骨轨），不能通用地剥掉数字。
+                if kind == "AnimationClip" and re.fullmatch(r"CharleySolider[123]", raw_bb, re.I):
+                    bb_code = raw_bb[:-1]
                 bb_key = bb_code.casefold()
                 grp = bangboo_groups.setdefault(bb_key, {"code": bb_code, "models": [], "clips": [], "aux_keys": {bb_key, raw_bb.lower(), f"bangboo_{bb_key}"}})
                 if kind == "GameObject":
@@ -594,6 +673,11 @@ class ZzzAdapter(GameAdapter):
                 m_npc = NAMED_NPC_RE.match(name)
                 if m_npc:
                     n_code = m_npc.group(1)
+                    # Cat 至 Cat06 共用 NPC_Cat_Type01 骨架，Size01/02 仅能匹配 Root。
+                    if re.fullmatch(r"NPC_Special_Cat\d*(?:_.*)?", name, re.I):
+                        n_code = "Cat"
+                    elif n_code.casefold() == "cat" and (m_npc.group(2) or "").lower().startswith("size"):
+                        continue
                     if NPC_NOISE_CODE_RE.match(n_code) or is_noise_role(n_code):
                         continue
                     n_key = n_code.casefold()
@@ -635,6 +719,16 @@ class ZzzAdapter(GameAdapter):
                     grp["attach_clips"].append({**entry, "variant": variant})
                 elif not _is_bad_clip(name):
                     grp["clips"].append({**entry, "variant": variant, "group": action_category(name)})
+
+        # 部分邦布的动画和 UI 在 NPC 栏。只有实际存在同名邦布模型时才归并。
+        for key in NPC_BANGBOO_CODES:
+            bangboo = bangboo_groups.get(key)
+            if not bangboo or not bangboo["models"] or key not in npc_groups:
+                continue
+            npc = npc_groups.pop(key)
+            bangboo["models"].extend(npc["models"])
+            bangboo["clips"].extend(npc["clips"])
+            bangboo["aux_keys"].update(npc["aux_keys"])
 
         # 皮肤归并到代理人 / 主角
         known_bases = [g["code"] for g in raw_actors.values() if g["models"] or g["clips"]]
@@ -802,14 +896,19 @@ class ZzzAdapter(GameAdapter):
             def _build_formatted_model(m: dict, is_scene_alt: bool = False, parent_vk: str = "") -> dict:
                 var_raw = m.get("variant", "")
                 var_key = _normalize_variant(var_raw).casefold()
+                base_key = motion_base(code, var_key)
+                skin = skin_name(var_raw, code)
                 part_kind = "actor"
-                if var_key in {"weapon", "cockpit", "floater"}:
+                if var_key == "weapon":
+                    part_kind = "weapon"
+                elif var_key in {"cockpit", "floater"}:
                     part_kind = "attachment"
                 elif var_key.startswith("robot"):
                     part_kind = "mech"
-                static = part_kind == "attachment"
+                elif base_key and not skin:
+                    part_kind = "form"
+                static = part_kind in ("attachment", "weapon")
                 var_lbl = variant_label(var_raw, code)
-                base_key = motion_base(code, var_key)
                 scene_key, scene_lbl = model_scene_info(m["name"], is_weapon=False)
                 m_keys = base_aux_keys.union(m.get("mesh_keys", ()))
                 if var_raw:
@@ -836,7 +935,7 @@ class ZzzAdapter(GameAdapter):
                     "idle_action_id": "" if static else _pick_idle_action_id(
                         clip_list, var_raw, explicit_idle, base_key),
                     "aux_cabs": model_aux,
-                    "skin_name": skin_name(var_raw, code),
+                    "skin_name": skin,
                     "layer_names": names_by_layer,
                     "label": m["name"],
                 }
@@ -863,8 +962,7 @@ class ZzzAdapter(GameAdapter):
                 }
                 for c in clip_list
             }
-            first_model = next((fm for fm in formatted_models.values() if not fm.get("is_scene_alt")), None)
-            entity_idle_id = first_model.get("idle_action_id", "") if first_model else ""
+            first_model = next(iter(formatted_models.values()))
             entity = AssetEntity(
                 id=rid,
                 section=section,
@@ -880,7 +978,8 @@ class ZzzAdapter(GameAdapter):
                 native=catalog,
                 thumb_key=f"zzz_{section}_{safe_name(code).lower()}",
                 action_groups=ACTION_GROUPS,
-                idle_action_id=entity_idle_id,
+                default_model_id=first_model["id"],
+                idle_action_id=first_model["idle_action_id"],
                 showcase=showcase,
             )
             entities[rid] = entity
@@ -890,37 +989,17 @@ class ZzzAdapter(GameAdapter):
 
         # 2) 生成独立 NPC（npcs）与独立邦布（bangboos）实体
         for sec_id, groups_dict, name_fn, prefix_re in (
-            ("npcs", npc_groups, npc_info, r"^NPC_"),
-            ("bangboos", bangboo_groups, bangboo_info, r"^(?:NPC_)?Bangboo_"),
+            ("npcs", npc_groups, npc_info, r"^NPC_(?:Special_)?"),
+            ("bangboos", bangboo_groups, bangboo_info, r"^(?:(?:NPC_)?Bangboo_|NPC_)"),
         ):
             for gkey, g in groups_dict.items():
                 if not g["models"]:
                     continue
                 code = g["code"]
 
-                def _rank_simple(a: dict):
-                    low = a["name"].casefold()
-                    is_ui = low.endswith("_ui")
-                    is_ld = low.endswith("_ld")
-                    return (
-                        is_ld,
-                        is_ui,
-                        -int(a.get("comps", 0)),
-                        "Persistent/" not in a["source"],
-                        len(a["name"]),
-                        low,
-                    )
-
-                models_sorted = sorted(g["models"], key=_rank_simple)
-                model_map = {}
-                for item in models_sorted:
-                    model_map.setdefault(item["name"].casefold(), {**item, "variant": item.get("variant", "")})
-                    if len(model_map) >= 6:
-                        break
-
                 clip_map = {}
                 for item in sorted(g["clips"], key=lambda a: (a["name"].casefold(), "Persistent/" not in a["source"])):
-                    if item.get("duration") is not None and int(item.get("core_bones", 0)) == 0:
+                    if not _has_body_motion(item):
                         continue
                     clip_map.setdefault(item["name"].casefold(), item)
                 clip_list = list(clip_map.values())
@@ -934,23 +1013,9 @@ class ZzzAdapter(GameAdapter):
                     cn_name, en_name, localized = prop_info(code, (cn_name, en_name, localized))
                 rid = f'{catalog["id"]}:zzz:{sec_id}:{gkey}'
                 aux_cabs = self._collect_aux_cabs(catalog, g["aux_keys"])
-                formatted_models = {}
-                for idx, m in enumerate(model_map.values()):
-                    tail = re.sub(prefix_re + re.escape(code) + r"_?", "", m["name"], flags=re.I).strip("_")
-                    var_lbl = tail or ("默认外观" if idx == 0 else m["name"])
-                    scene_key, scene_lbl = model_scene_info(m["name"], is_weapon=False)
-                    formatted_models[m["id"]] = {
-                        **m,
-                        "variant_key": tail.casefold(),
-                        "variant_label": var_lbl,
-                        "scene_key": scene_key,
-                        "scene_label": scene_lbl,
-                        "is_weapon": False,
-                        "idle_action_id": idle_id,
-                        "aux_cabs": self._collect_aux_cabs(catalog, g["aux_keys"].union(m["mesh_keys"]))
-                                    if m.get("mesh_keys") else aux_cabs,
-                        "label": m["name"],
-                    }
+                formatted_models = self._simple_models(
+                    catalog, g["models"], code, prefix_re, g["aux_keys"], idle_id, is_prop)
+                primary = next(iter(formatted_models.values()))
                 entity = AssetEntity(
                     id=rid,
                     section=section,
@@ -966,7 +1031,8 @@ class ZzzAdapter(GameAdapter):
                     native=catalog,
                     thumb_key=f"zzz_{sec_id}_{safe_name(code).lower()}",
                     action_groups=ACTION_GROUPS,
-                    idle_action_id=idle_id,
+                    default_model_id=primary["id"],
+                    idle_action_id=primary["idle_action_id"],
                 )
                 entities[rid] = entity
                 sections[section].append(entity)
@@ -983,19 +1049,16 @@ class ZzzAdapter(GameAdapter):
             code = rules.WENGINE_RE.fullmatch(model["name"])[1]
             title, sub_en, has_cn = wengine_info(code, fallback_title=model["name"])
             tier_rank = {"S": 0, "A": 1, "B": 2}[code[0].upper()]
-            section = "wengines" if has_cn else "props"
-            if section == "props":
-                title, sub_en, has_cn = prop_info(code, (title, sub_en, False))
             rid = f'{catalog["id"]}:zzz:wengines:{w_key}'
             formatted_models = {model["id"]: {
                 **model, "variant": "", "variant_key": "__weapon__", "variant_label": title,
-                "scene_key": "weapon", "scene_label": "音擎" if section == "wengines" else "模型",
+                "scene_key": "weapon", "scene_label": "音擎",
                 "is_weapon": True, "static_mesh": True, "label": title,
                 "component_kind": "weapon", "static_only": True, "idle_action_id": "",
             }}
             entity = AssetEntity(
                 id=rid,
-                section=section,
+                section="wengines",
                 name=title,
                 english_name=sub_en,
                 code=code,
@@ -1008,43 +1071,20 @@ class ZzzAdapter(GameAdapter):
                 native=catalog,
                 thumb_key=f"zzz_wengines_{safe_name(w_key).lower()}",
                 action_groups=ACTION_GROUPS,
+                default_model_id=model["id"],
+                idle_action_id="",
             )
             entities[rid] = entity
-            if section == "wengines":
-                wengine_pairs.append((tier_rank, entity))
-            else:
-                sections["props"].append(entity)
+            wengine_pairs.append((tier_rank, entity))
         wengine_pairs.sort(key=lambda pair: (not pair[1].has_localized_name, pair[0], pair[1].name.casefold()))
         sections["wengines"] = [ent for _, ent in wengine_pairs]
 
         # 4) 生成敌人（enemies）实体
         for m_key, m_grp in enemy_groups.items():
-            raw_models = m_grp["models"] or m_grp["fallback_models"][:1]
+            raw_models = m_grp["models"] or m_grp["fallback_models"]
             if not raw_models:
                 continue
             code = m_grp["code"]
-
-            def _enemy_rank(a: dict):
-                low = a["name"].casefold()
-                exact_base = low in (f"monster_{m_key}", f"avatar_monster_{m_key}")
-                is_avatar = low == f"monster_{m_key}_avatar"
-                comps = int(a.get("comps", 0))
-                return (
-                    not exact_base,
-                    not is_avatar,
-                    comps < 4,
-                    -comps,
-                    "Persistent/" not in a["source"],
-                    len(a["name"]),
-                    a["name"].casefold(),
-                )
-
-            models_sorted = sorted(raw_models, key=_enemy_rank)
-            model_map = {}
-            for item in models_sorted:
-                model_map.setdefault(item["name"].casefold(), {**item, "variant": ""})
-                if len(model_map) >= 6:
-                    break
 
             clip_map = {}
             for item in sorted(m_grp["clips"], key=lambda a: (a["name"].casefold(), "Persistent/" not in a["source"])):
@@ -1053,26 +1093,13 @@ class ZzzAdapter(GameAdapter):
             enemy_idle_id = _pick_idle_action_id(clip_list, explicit_idle=default_idle_override("enemies", code))
 
             rid = f'{catalog["id"]}:zzz:enemies:{m_key}'
-            formatted_models = {}
             enemy_keys = {f"monster_{m_key}", m_key}
-            for idx, m in enumerate(model_map.values()):
-                tail = re.sub(rf"^(?:Avatar_)?Monster_{re.escape(code)}_?", "", m["name"], flags=re.I).strip("_")
-                var_lbl = tail or ("默认外观" if idx == 0 else m["name"])
-                formatted_models[m["id"]] = {
-                    **m,
-                    "variant_key": tail.casefold(),
-                    "variant_label": var_lbl,
-                    "scene_key": "combat",
-                    "scene_label": "常规",
-                    "is_weapon": False,
-                    "idle_action_id": enemy_idle_id,
-                    "aux_cabs": self._collect_aux_cabs(catalog, enemy_keys.union(m["mesh_keys"]))
-                                if m.get("mesh_keys") else (),
-                    "label": m["name"],
-                }
             mon_cn, mon_en, mon_loc = enemy_info(code)
             helper = re.fullmatch(r"S[ACE]?\d+|Show\d+|Base|Default|FocusPoint|Head|Core|Special|Boss", code, re.I)
             section = "props" if helper else "enemies"
+            formatted_models = self._simple_models(
+                catalog, raw_models, code, r"^(?:Avatar_)?Monster_", enemy_keys, enemy_idle_id, bool(helper))
+            primary = next(iter(formatted_models.values()))
             if helper:
                 mon_cn, mon_en, mon_loc = prop_info(code, (mon_cn, mon_en, mon_loc))
             entity = AssetEntity(
@@ -1090,7 +1117,8 @@ class ZzzAdapter(GameAdapter):
                 native=catalog,
                 thumb_key=f"zzz_enemies_{safe_name(code).lower()}",
                 action_groups=ACTION_GROUPS,
-                idle_action_id=enemy_idle_id,
+                default_model_id=primary["id"],
+                idle_action_id=primary["idle_action_id"],
             )
             entities[rid] = entity
             sections[section].append(entity)
@@ -1103,6 +1131,5 @@ class ZzzAdapter(GameAdapter):
         sections["drives"].sort(key=lambda item: item["number"])
         index_images(sections, image_seen, self.section_spec("images"), image_info)
         for entity in entities.values():
-            entity.default_model_id = entity.default_model().get("id", "")
             describe_actions(entity)
         return LibrarySnapshot(entities=entities, sections=sections)

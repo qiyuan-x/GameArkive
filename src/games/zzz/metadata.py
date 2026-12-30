@@ -26,7 +26,7 @@ AUX_IGNORED_KEYS = [
     "tree", "grass", "rock", "water", "sky", "cloud", "shadow", "collider", "volume",
     "audio", "sound", "bone", "bip", "root", "dummy", "helper", "lod", "decals", "decal",
     "city", "street", "floor", "wall", "door", "window", "chair", "table", "box", "crate",
-    "separatemesh", "combinedmesh",
+    "separatemesh", "combinedmesh", "body", "face", "hair", "device", "npc", "destruction",
 ]
 
 ACTION_GROUPS = ("待机", "战斗", "移动", "剧情", "展示", "其他", "全部")

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from core.fs_utils import is_reparse, walk_package_files
 from core.contracts import AssetEntity, GameDetectResult, LibrarySnapshot, SectionSpec, safe_name
-from games.base import GameAdapter
+from games.base import GameAdapter, describe_actions
 from . import catalog as rules
 
 
@@ -23,7 +23,9 @@ KNOWN_ANIMESTUDIO_PROFILES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = 
     ("LoveAndDeepspace_Data", "恋与深空", "LoveAndDeepspace", ("StreamingAssets", "Persistent")),
 )
 
-ACTOR_GROUP_RE = re.compile(r"^(Avatar|NPC|Monster|Weapon|Char|Hero)_([A-Za-z0-9]+)(?:_(\d{2}))?", re.I)
+WEAPON_RE = re.compile(r"(?:^|_)weapon\d*(?:_|$)", re.I)
+ANIMATION_RE = re.compile(r"^(.+)_(?:ani|anim|animation)_(.+)$", re.I)
+MOTION_RE = re.compile(r"^(?:(.+)_)?((?:idle|standby|walk|run|jump|attack|hit|death)\d*(?:_.*)?)$", re.I)
 
 
 def _match_known_profile(root: Path):
@@ -55,13 +57,12 @@ def _pick_generic_idle(clips: list[dict]) -> str:
     best_score = 999
     bad_re = re.compile(r"(?:^|_)(?:floater|ac|facial|blink|weapon|camera|afk)(?:$|_)", re.I)
     for item in clips:
-        low = (item.get("name") or "").casefold()
-        tail = low.split("_ani_", 1)[-1] if "_ani_" in low else low
+        tail = item["short_name"].casefold()
         if "idle" not in tail and "standby" not in tail:
             continue
         if bad_re.search(tail):
             continue
-        if "idle_loop" in tail or tail.endswith("_idle"):
+        if tail == "idle" or "idle_loop" in tail or tail.endswith("_idle"):
             score = 1
         elif "idle_show" in tail or "stand_idle" in tail or "standby" in tail:
             score = 2
@@ -78,7 +79,7 @@ class GenericUnityAdapter(GameAdapter):
     name = "通用 Unity 游戏"
     bridge_game_type = "Normal"
     default_shader = "textured"
-    catalog_salt = "unity-generic-v3"
+    catalog_salt = "unity-generic-v4"
 
     def sections(self) -> list[SectionSpec]:
         return rules.sections()
@@ -126,14 +127,9 @@ class GenericUnityAdapter(GameAdapter):
         sections: dict[str, list] = {s.id: [] for s in self.sections()}
         version = catalog.get("version") or catalog.get("profile") or "Unity"
 
-        models_by_group: dict[str, list[dict]] = {}
-        clips_by_group: dict[str, list] = {}
-
-        def _actor_key(asset_name: str) -> str:
-            m = ACTOR_GROUP_RE.match(asset_name)
-            if not m:
-                return ""
-            return f"{m.group(1)}_{m.group(2)}".casefold()
+        models: dict[str, dict] = {}
+        clips: list[dict] = []
+        actors_by_source: dict[tuple, set[str]] = {}
 
         for entry in self.ordered_entries(catalog):
             kind = entry["kind"]
@@ -151,58 +147,63 @@ class GenericUnityAdapter(GameAdapter):
                 sections["textures"].append(item)
                 continue
             if kind == "GameObject" and int(entry.get("comps", 0)) >= 2:
-                # 跳过星铁技能道具碎片（如 Skill_XXX_Model、Model_Effect），保留主体角色/怪物/武器模型
                 low = entry["name"].casefold()
-                if re.search(r"(?:_effect|_skill_.*_model|_idleshow_.*_model|_lod[1-9](?:_|$))", low):
+                if not low or re.search(r"_lod[1-9](?:_|$)", low):
                     continue
-                gkey = _actor_key(entry["name"]) or entry["name"].casefold()
-                models_by_group.setdefault(gkey, []).append(entry)
+                if low not in models or int(entry["comps"]) > int(models[low]["comps"]):
+                    models[low] = entry
+                if not WEAPON_RE.search(low):
+                    source = (entry["source"], entry.get("cab", ""))
+                    actors_by_source.setdefault(source, set()).add(low)
             elif kind == "AnimationClip":
-                gkey = _actor_key(entry["name"])
-                if gkey:
-                    clips_by_group.setdefault(gkey, []).append(entry)
+                clips.append(entry)
 
-        for gkey, cand_models in sorted(models_by_group.items()):
-            # 优先保留主体模型（如 *_Model_Chara），按名称去重并优先高组件数
-            dedup_models: dict[str, dict] = {}
-            for item in cand_models:
-                mk = item["name"].casefold()
-                prev = dedup_models.get(mk)
-                if prev is None or int(item.get("comps", 0)) > int(prev.get("comps", 0)):
-                    dedup_models[mk] = item
+        # 使用完整模型名作身份；只将明确带 Weapon 标记的部件归入已存在的本体。
+        models_by_group: dict[str, list[dict]] = {}
+        for key, item in models.items():
+            weapon = WEAPON_RE.search(key)
+            stem = key[:weapon.start()] if weapon else key
+            group = stem if stem in models else key
+            models_by_group.setdefault(group, []).append({**item, "is_weapon": bool(weapon)})
 
-            ordered = sorted(
-                dedup_models.values(),
-                key=lambda x: (
-                    not x["name"].casefold().endswith("_model_chara"),
-                    "_model_others" in x["name"].casefold() or "_model_special" in x["name"].casefold(),
-                    -int(x.get("comps", 0)),
-                    len(x["name"]),
-                    x["name"].casefold(),
-                ),
-            )
-            primary = ordered[0]
+        clips_by_group: dict[str, dict[str, dict]] = {}
+        for clip in clips:
+            match = ANIMATION_RE.match(clip["name"]) or MOTION_RE.match(clip["name"])
+            if not match:
+                continue
+            owner, short = match.groups()
+            if owner:
+                key = owner.casefold()
+            else:
+                # 无主语的 Idle、Walk 等仅在同一源文件和 CAB 内有唯一候选时关联。
+                candidates = actors_by_source.get((clip["source"], clip.get("cab", "")), ())
+                if len(candidates) != 1:
+                    continue
+                key = next(iter(candidates))
+            if key in models and not WEAPON_RE.search(key):
+                clips_by_group.setdefault(key, {}).setdefault(clip["name"].casefold(), {**clip, "short_name": short})
+
+        for gkey, cand_models in models_by_group.items():
+            primary = models[gkey]
             name = primary["name"]
-            # 严禁按 Avatar/Monster/NPC 等大类前缀全库广播动作，仅严格匹配同分组键，防止 N×M 动作引用爆炸
-            matched_clips = clips_by_group.get(gkey, [])
-            # 去重同名动画
-            clip_dedup = {}
-            for c in matched_clips:
-                clip_dedup.setdefault(c["name"].casefold(), c)
-            unique_clips = list(clip_dedup.values())
+            unique_clips = list(clips_by_group.get(gkey, {}).values())
+            idle_id = _pick_generic_idle(unique_clips)
 
             formatted_models = {}
-            for idx, item in enumerate(ordered[:12]):
+            for item in sorted(cand_models, key=lambda m: (m["is_weapon"], m["name"].casefold())):
                 mname = item["name"]
-                v_label = "默认外观" if idx == 0 else mname.replace(gkey, "", 1).strip("_") or f"外观 {idx + 1}"
+                is_weapon = item["is_weapon"]
+                variant = mname[len(name):].lstrip("_")
                 formatted_models[item["id"]] = {
                     **item,
-                    "variant": "" if idx == 0 else v_label,
-                    "variant_key": "" if idx == 0 else v_label.casefold(),
-                    "variant_label": v_label,
-                    "scene_key": "default",
-                    "scene_label": "常规",
-                    "is_weapon": False,
+                    "variant": variant,
+                    "variant_key": variant.casefold(),
+                    "variant_label": variant or ("武器" if is_weapon else "默认外观"),
+                    "scene_key": "weapon" if is_weapon else "default",
+                    "scene_label": "武器" if is_weapon else "常规",
+                    "component_kind": "weapon" if is_weapon else "actor",
+                    "static_only": is_weapon,
+                    "idle_action_id": "" if is_weapon else idle_id,
                     "label": mname,
                 }
 
@@ -218,25 +219,23 @@ class GenericUnityAdapter(GameAdapter):
                 version=version,
                 models=formatted_models,
                 actions={
-                    c["id"]: {**c, "label": c["name"], "short_name": c["name"], "action_role": "common",
-                              "variant": "", "group": "其他", "duration": None}
+                    c["id"]: {**c, "label": c["name"], "variant": "", "group": "其他"}
                     for c in unique_clips
                 },
                 native=catalog,
                 thumb_key=f"unity_models_{safe_name(primary['id']).lower()}",
                 action_groups=self.action_groups(),
-                idle_action_id=_pick_generic_idle(unique_clips),
+                default_model_id=primary["id"],
+                idle_action_id=idle_id,
             )
+            describe_actions(entity)
             entities[rid] = entity
             sections["models"].append(entity)
 
         sections["models"].sort(key=lambda r: (
-            not r.name.lower().startswith("avatar_"),
             len(r.actions) == 0,
             -len(r.actions),
             r.name.casefold(),
         ))
         sections["textures"].sort(key=lambda x: x["name"].casefold())
-        for entity in entities.values():
-            entity.default_model_id = entity.default_model().get("id", "")
         return LibrarySnapshot(entities=entities, sections=sections)

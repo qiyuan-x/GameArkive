@@ -8,7 +8,18 @@ from .metadata import AUX_IGNORED_KEYS
 WENGINE_RE = re.compile(r"^Weapon_([SAB]_(?:Common_)?\d+)(_Model)?$", re.I)
 
 
-# 按本游戏的骨骼路径识别躯干轨，避免其他游戏的同名轨道参与判定。
+# 3.4.0 邦布待机实测路径。Unity 路径区分大小写，不能用共用的 Root 或武器根判定躯干。
+_BANGBOO_ROOTS = (
+    "Root/Bangboo_Root",
+    "Root/BangBoo_Root",
+    "Root/Bip_Root",
+    "Root/Body_Root",
+    "Root/Biped_Root",
+    "Root/Cryboo_Root/Bangboo_Root",
+    "Root/Root_Box/Root_Bang",
+    "Root/Weapon_Root/Wp_Turn_Root/Bangboo_Root",
+)
+
 CORE_BODY_PATHS = (
     "Bip001",
     "Bip001/Bip001 Pelvis",
@@ -31,6 +42,12 @@ CORE_BODY_PATHS = (
     "Bip001/Skin_Pelvis",
     "Bip001/Skin_Pelvis/Skin_Spine",
     "Bone_Root/Bip001/Skin_Pelvis",
+    "Skn_Root/Par_Pelvis",
+    "Skn_Root/Par_Pelvis/Par_Spine",
+    *(f"{root}/Bip001{suffix}" for root in _BANGBOO_ROOTS
+      for suffix in ("", "/Skin_Pelvis", "/Skin_Pelvis/Skin_Spine")),
+    "Root/Weapon_Root/Wp_Turn_Root/Bangboo_Root/Bip001/Bip001 Pelvis",
+    "Root/Weapon_Root/Wp_Turn_Root/Bangboo_Root/Bip001/Bip001 Pelvis/Bip001 Spine",
 )
 
 
@@ -62,7 +79,7 @@ def build_scan_spec(picked: set[str], game_type: str) -> dict:
             "types": ["GameObject", "AnimationClip"],
             "include": r"^(?:NPC_)?Bangboo_[A-Za-z]",
         })
-    if picked & {"npcs", "props"}:
+    if picked & {"npcs", "props", "bangboos"}:
         rules.append({
             "scope": "npcs",
             "types": ["GameObject", "AnimationClip"],
@@ -74,7 +91,7 @@ def build_scan_spec(picked: set[str], game_type: str) -> dict:
             "types": ["GameObject", "AnimationClip"],
             "include": r"^(?:Monster|Avatar_Monster)_[A-Z0-9]",
         })
-    if picked & {"wengines", "props"}:
+    if "wengines" in picked:
         rules.append({
             "scope": "wengines",
             "types": ["GameObject"],
@@ -102,7 +119,7 @@ def build_scan_spec(picked: set[str], game_type: str) -> dict:
             "enabled": want_3d,
             "strip_prefixes": ["SeparateMesh_", "CombinedMesh_"],
             "skip_lod_prefixes": ["SeparateMesh_"],
-            "lod_pattern": r"_LOD[1-9](?:$|_)",
+            "lod_pattern": r"_LOD(?:[1-9](?:$|_)|$)",
             "key_patterns": [
                 r"^(?:Avatar|NPC)_(?:Female|Male|Other)_(?:Size\d+_)?([A-Za-z][A-Za-z0-9]*)",
                 r"^NPC_(?!Bangboo)([A-Za-z][A-Za-z0-9]*)",

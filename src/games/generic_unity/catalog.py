@@ -18,20 +18,15 @@ def sections() -> list[SectionSpec]:
 def build_scan_spec(picked: set[str], game_type: str) -> dict:
     rules = []
     if "models" in picked:
+        exclude = NOISE_GO_EXCLUDE
         if game_type in ("GI", "BH3"):
-            rules.append({
-                "scope": "models",
-                "types": ["GameObject", "AnimationClip"],
-                "include": r"^(?:Avatar|NPC|Monster|Weapon|Char)_",
-                "exclude": r"(?:_Lod[1-9]|_Effect|_FX|_Collider|_HitBox|_Shadow|_Camera|_Root|_Bone|Bip\d+|_Facial|_Blink)(?:_|$)",
-            })
-        else:
-            rules.append({
-                "scope": "models",
-                "types": ["GameObject", "AnimationClip"],
-                "include": "*",
-                "exclude": NOISE_GO_EXCLUDE,
-            })
+            exclude += r"|_(?:Lod[1-9]|Effect|FX|Collider|HitBox|Shadow|Camera|Root|Bone|Bip\d+|Facial|Blink)(?:_|$)"
+        rules.append({
+            "scope": "models",
+            "types": ["GameObject", "AnimationClip"],
+            "include": "*",
+            "exclude": exclude,
+        })
     if "textures" in picked:
         if game_type in ("GI", "BH3"):
             rules.append({
