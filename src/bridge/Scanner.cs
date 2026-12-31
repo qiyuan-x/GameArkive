@@ -18,7 +18,7 @@ internal static class Scanner
         {
             if (level != LoggerEvent.Error) return;
             Current.Value?.Report(message);
-            Console.Error.WriteLine($"[Error] {message}");
+            Console.Error.WriteLine(Program.Stdio ? "[Error] SOURCE_INCOMPLETE" : $"[Error] {message}");
         }
     }
 
@@ -28,7 +28,7 @@ internal static class Scanner
         public string Error => _first ?? "";
         public void Report(string message)
         {
-            var line = message.Split(['\r', '\n'], 2)[0];
+            var line = Program.Stdio ? "SOURCE_INCOMPLETE" : message.Split(['\r', '\n'], 2)[0];
             if (string.IsNullOrWhiteSpace(line)) line = "读取资源包失败。";
             Interlocked.CompareExchange(ref _first, line.Length > 512 ? line[..512] : line, null);
         }
@@ -37,7 +37,8 @@ internal static class Scanner
     private sealed record SourceState(string source, string status, int serialized_files, int matched, string error);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public static void BuildIndex(string[] args)
+    public static (string Candidate, int Total, string[] Failed) BuildIndex(string[] args,
+        string? profile = null, Action<string, int, int, int>? progress = null)
     {
         var sourceRoot = Path.GetFullPath(args[1]);
         var listFile = Path.GetFullPath(args[2]);
@@ -47,6 +48,9 @@ internal static class Scanner
         var removeListFile = args.Length >= 7 && args[6] != "-" ? Path.GetFullPath(args[6]) : null;
 
         var spec = CompiledScanSpec.LoadFromFile(specPath);
+        var game = GameResolver.Resolve(spec.GameType);
+        if (profile != null && GameResolver.Resolve(profile).Type != game.Type)
+            throw new InvalidDataException("PROFILE_MISMATCH: 扫描规则与请求的游戏类型不一致。");
         var corePaths = spec.CoreBodyPaths.Select(UnityCrc32).ToHashSet();
 
         var files = File.ReadAllLines(listFile)
@@ -60,9 +64,9 @@ internal static class Scanner
             var rel = Path.GetRelativePath(sourceRoot, file);
             if (Path.IsPathRooted(rel) || rel == ".." || rel.StartsWith(".." + Path.DirectorySeparatorChar))
                 throw new InvalidDataException($"资源文件不在游戏目录：{file}");
+            if (profile != null) CabMapLookup.ResolvePath(sourceRoot, rel);
         }
 
-        var game = GameResolver.Resolve(spec.GameType);
         Directory.CreateDirectory(outputDir);
         Directory.SetCurrentDirectory(outputDir);
         var logger = new SourceLog();
@@ -88,8 +92,13 @@ internal static class Scanner
             {
                 if (!force && now - lastReportTick < 150) return;
                 lastReportTick = now;
-                Console.WriteLine($"PROGRESS {Volatile.Read(ref done)}/{total} {Volatile.Read(ref matched)}");
-                Console.Out.Flush();
+                if (progress != null)
+                    progress("index", Volatile.Read(ref done), total, Volatile.Read(ref matched));
+                else
+                {
+                    Console.WriteLine($"PROGRESS {Volatile.Read(ref done)}/{total} {Volatile.Read(ref matched)}");
+                    Console.Out.Flush();
+                }
             }
         }
 
@@ -241,7 +250,8 @@ internal static class Scanner
                     catch (Exception ex)
                     {
                         errors.Report(ex.Message);
-                        Console.Error.WriteLine($"读取失败：{relPosix}：{ex.Message}");
+                        Console.Error.WriteLine(Program.Stdio ? $"SOURCE_INCOMPLETE: {ex.GetType().Name}"
+                            : $"读取失败：{relPosix}：{ex.Message}");
                     }
                     finally
                     {
@@ -261,10 +271,15 @@ internal static class Scanner
         }
 
         ReportProgress(true);
-        Console.WriteLine("PHASE saving");
-        Console.Out.Flush();
+        if (progress != null) progress("saving", done, total, matched);
+        else
+        {
+            Console.WriteLine("PHASE saving");
+            Console.Out.Flush();
+        }
 
         var results = states.OrderBy(s => s.source, StringComparer.OrdinalIgnoreCase).ToArray();
+        var failed = results.Where(r => r.status is "failed" or "partial").Select(r => r.source).ToArray();
         var catalogPath = Path.Combine(outputDir, "catalog.json");
         using (var fs = File.Create(catalogPath))
         using (var writer = new Utf8JsonWriter(fs))
@@ -275,10 +290,8 @@ internal static class Scanner
             writer.WriteNumber("MeshSchema", 1);
             writer.WritePropertyName("source_states");
             JsonSerializer.Serialize(writer, results);
-            writer.WriteStartArray("FailedSources");
-            foreach (var result in results)
-                if (result.status is "failed" or "partial") writer.WriteStringValue(result.source);
-            writer.WriteEndArray();
+            writer.WritePropertyName("FailedSources");
+            JsonSerializer.Serialize(writer, failed);
             writer.WriteStartArray("AssetEntries");
             foreach (var e in entriesBag)
             {
@@ -347,6 +360,7 @@ internal static class Scanner
         }
 
         CabMapLookup.WriteCabMap(sourceRoot, outputDir, "catalog", existingMapBin, removePaths, cabBag);
+        return (catalogPath, total, failed);
     }
 
     private static string? MatchScope(CompiledRule[] rules, string typeName, string assetName)

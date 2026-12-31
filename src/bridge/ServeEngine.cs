@@ -12,18 +12,55 @@ internal static partial class ServeEngine
 {
     private static QuietErrorLogger? _logger;
 
+    internal sealed class Session
+    {
+        public string Root { get; }
+        private readonly Game _game;
+        private readonly CabMapLookup _index;
+
+        public Session(string source, string? catalog, string profile)
+        {
+            Root = Path.GetFullPath(source);
+            _logger = new QuietErrorLogger();
+            Logger.Default = _logger;
+            Logger.Flags = LoggerEvent.Error;
+            _game = GameResolver.Resolve(profile);
+            _index = new CabMapLookup(Root, MapPath(catalog));
+        }
+
+        private static string? MapPath(string? path) =>
+            string.IsNullOrEmpty(path) || path == "-" ? null : Path.GetFullPath(path);
+
+        public void Reload(string? path) => _index.Load(MapPath(path));
+        public void Clear() => _index.Clear();
+
+        public object Export(string op, JsonElement request, Action<string, int>? progress = null,
+            HashSet<string>? files = null)
+        {
+            _logger!.ResetRecent();
+            _index.ResetDiagnostics();
+            foreach (string field in new[] { "profile", "game_type" })
+                if (request.TryGetProperty(field, out _) &&
+                    GameResolver.Resolve(ReadOptionalString(request, field)).Type != _game.Type)
+                    throw new InvalidDataException($"PROFILE_MISMATCH: 请求与会话类型 {_game.Type} 不一致。");
+
+            return op switch
+            {
+                "export_model" or "export_motion" => HandleExportFbx(request, Root, _game, _index,
+                    progress ?? EmitProgress, files),
+                "export_textures" => HandleExportTexturesOnly(request, Root, _game, _index),
+                "export_image" => HandleExportImage(request, Root, _game, _index),
+                _ => throw new ArgumentException($"未知命令: {op}")
+            };
+        }
+
+        public object Failure(Exception ex) => new ExportReport(_index, null).Failure(ex.Message);
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static void RunServeLoop(string gameRootArg, string mapBinArg, string gameTypeArg)
     {
-        var gameRoot = Path.GetFullPath(gameRootArg);
-        var mapBin = mapBinArg == "-" ? null : Path.GetFullPath(mapBinArg);
-        _logger = new QuietErrorLogger();
-        Logger.Default = _logger;
-        Logger.Flags = LoggerEvent.Error;
-
-        var defaultGame = GameResolver.Resolve(gameTypeArg);
-        var cabIndex = new CabMapLookup(gameRoot, mapBin);
-
+        var session = new Session(gameRootArg, mapBinArg, gameTypeArg);
         Console.WriteLine("{\"ready\":true}");
         Console.Out.Flush();
 
@@ -31,67 +68,40 @@ internal static partial class ServeEngine
         while ((line = Console.ReadLine()) != null)
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
-            _logger.ResetRecent();
-            cabIndex.ResetDiagnostics();
             try
             {
                 using var doc = JsonDocument.Parse(line);
                 var root = doc.RootElement;
                 var cmd = root.GetProperty("cmd").GetString();
-
                 if (cmd == "quit")
                 {
-                    cabIndex.Clear();
+                    session.Clear();
                     Console.WriteLine("{\"ok\":true}");
                     Console.Out.Flush();
                     break;
                 }
+                object response;
                 if (cmd == "reload_map")
                 {
-                    var nextMap = root.GetProperty("map").GetString();
-                    cabIndex.Load(string.IsNullOrEmpty(nextMap) || nextMap == "-" ? null : Path.GetFullPath(nextMap));
-                    Console.WriteLine("{\"ok\":true}");
-                    Console.Out.Flush();
-                    continue;
+                    session.Reload(root.GetProperty("map").GetString());
+                    response = new { ok = true };
                 }
-
-                var reqGame = root.TryGetProperty("game_type", out var gtEl)
-                    ? GameResolver.Resolve(gtEl.ValueKind == JsonValueKind.String ? gtEl.GetString() : null)
-                    : defaultGame;
-                if (reqGame.Type != defaultGame.Type)
-                    throw new InvalidDataException($"PROFILE_MISMATCH: 会话为 {defaultGame.Type}，请求为 {reqGame.Type}。");
-
-                if (cmd == "export_fbx")
+                else
                 {
-                    var res = HandleExportFbx(root, gameRoot, reqGame, cabIndex);
-                    Console.WriteLine(JsonSerializer.Serialize(res));
-                    Console.Out.Flush();
-                    continue;
+                    response = session.Export(cmd switch
+                    {
+                        "export_fbx" => "export_model",
+                        "export_textures_only" => "export_textures",
+                        _ => cmd ?? ""
+                    }, root);
                 }
-                if (cmd == "export_textures_only")
-                {
-                    var res = HandleExportTexturesOnly(root, gameRoot, reqGame, cabIndex);
-                    Console.WriteLine(JsonSerializer.Serialize(res));
-                    Console.Out.Flush();
-                    continue;
-                }
-                if (cmd == "export_image")
-                {
-                    var res = HandleExportImage(root, gameRoot, reqGame, cabIndex);
-                    Console.WriteLine(JsonSerializer.Serialize(res));
-                    Console.Out.Flush();
-                    continue;
-                }
-
-                Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = $"未知命令: {cmd}" }));
-                Console.Out.Flush();
+                Console.WriteLine(JsonSerializer.Serialize(response));
             }
             catch (Exception ex)
             {
-                var report = new ExportReport(cabIndex, null);
-                Console.WriteLine(JsonSerializer.Serialize(report.Failure(ex.Message)));
-                Console.Out.Flush();
+                Console.WriteLine(JsonSerializer.Serialize(session.Failure(ex)));
             }
+            Console.Out.Flush();
         }
     }
 

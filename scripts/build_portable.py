@@ -13,8 +13,15 @@ from importlib.metadata import distribution
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from core.engine_reader import EngineReader
+from core.kernel_registry import KernelRegistry
+from core.reader_protocol import KernelManifest
+
 VERSION = (ROOT / "src/core/VERSION").read_text(encoding="ascii").strip()
 BRIDGE = "GameArkive.Bridge"
+READER = Path("readers/AnimeStudio")
 NATIVE = (
     "AnimeStudio.ACL.DB.dll", "AnimeStudio.ACL.SR.dll", "AnimeStudio.ACL.ZZZ.dll",
     "AnimeStudio.FBXNative.dll", "AnimeStudio.Ooz.dll", "libSkiaSharp.dll",
@@ -68,21 +75,53 @@ def build_window(stage: Path) -> Path:
     return stage / "out/GameArkive"
 
 
-def add_reader(stage: Path, app: Path) -> None:
-    reader = Path("readers/AnimeStudio")
-    source = stage / reader / "bin"
-    target = app / reader / "bin"
-    target.mkdir(parents=True)
-    shutil.copyfile(source.parent / "LICENSE", target.parent / "LICENSE")
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def assemble_reader(upstream: Path, root: Path) -> None:
+    """只从本次发布输出选取运行文件。不要把解压目录里的其他程序写进清单。"""
+    source = upstream / "bin"
+    target = root / "bin"
+    root.mkdir(parents=True)
+    shutil.copyfile(upstream / "LICENSE", root / "LICENSE")
     deps = json.loads((source / f"{BRIDGE}.deps.json").read_text(encoding="utf-8-sig"))
     packages = deps["targets"][deps["runtimeTarget"]["name"]]
     names = [file for package in packages.values() for file in package.get("runtime", {})]
-    # 只包含桥接进程所需的托管库和原生库，不分发上游 GUI、命令行程序或用户配置。
+    if any(Path(name).name != name or not name.endswith(".dll") for name in names):
+        raise RuntimeError("Bridge 托管依赖路径异常")
     for name in [*names, *NATIVE, f"{BRIDGE}.exe", f"{BRIDGE}.deps.json", f"{BRIDGE}.runtimeconfig.json"]:
         (target / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, target / name)
     for name in ("vcruntime140.dll", "vcruntime140_1.dll"):
         shutil.copyfile(Path(sys.base_prefix) / name, target / name)
+
+    # 声明宿主预期契约，不能先运行待校验内核、再无条件采信它自报的能力。
+    files = [{"path": path.relative_to(root).as_posix(), "size": path.stat().st_size, "sha256": sha256(path)}
+             for path in sorted(root.rglob("*")) if path.is_file()]
+    manifest = {
+        "manifest_version": 1, "kernel_id": "gamearkive.unity", "engine": "unity",
+        "kernel_version": VERSION, "upstream_version": "AnimeStudioUltimate-1.8.1",
+        "protocol_version": 2, "protocol_minor": 0, "rid": "win-x64", "entry": f"bin/{BRIDGE}.exe",
+        "runtime": {"tfm": "net9.0", "roll_forward": "Major"},
+        "supported_formats": {"model": ["fbx"], "motion": ["grm1"], "image": ["png"],
+                              "export": ["fbx", "fbx-animation", "png"]},
+        "features": ["index.delta", "textures.lazy", "motion.layers", "motion.morph"],
+        "reader_abi": {"locator": 1, "index": 2, "sidecar": "unity-cab-3", "model": 4, "motion": 1, "texture": 1},
+        "licenses": ["LICENSE"], "files": files,
+    }
+    (root / "kernel.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
+    KernelManifest.load(root)
+
+
+def add_reader(stage: Path, app: Path) -> None:
+    source = stage / READER
+    manifest = KernelManifest.load(source)
+    for name in ["kernel.json", *(item["path"] for item in manifest.files)]:
+        target = app / READER / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, target)
     shutil.copytree(stage / "runtime", app / "runtime")
 
 
@@ -133,31 +172,41 @@ def verify(folder: Path, stage: Path) -> None:
     runtime = str(app / "runtime")
     env = dict(os.environ, DOTNET_ROOT=runtime, DOTNET_ROOT_X64=runtime, DOTNET_ROLL_FORWARD="Major",
                TEMP=str(stage), TMP=str(stage), DOTNET_CLI_HOME=str(stage))
-    reader = app / "readers/AnimeStudio/bin"
-    exe = reader / f"{BRIDGE}.exe"
-    if list(reader.glob("Mono.Cecil*")):
-        raise RuntimeError("便携包包含读取器构建工具")
+    handle = KernelRegistry(reader_dir=app / READER).resolve("unity")
+    exe = handle.entry_path
+    for path in handle.root.rglob("*"):
+        if path.name.startswith(("Mono.Cecil", "ReaderPolicy")) or (path.suffix.lower() == ".exe" and path != exe):
+            raise RuntimeError(f"便携包包含多余的读取器构建工具或程序：{path.name}")
 
-    def reader_snapshot():
-        return {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in reader.rglob("*")}
+    def snapshot():
+        return {p: (p.stat().st_mtime_ns, sha256(p) if p.is_file() else None) for p in folder.rglob("*")}
 
-    before = reader_snapshot()
+    before = snapshot()
+    EngineReader(handle, env=env, cwd=stage).capabilities()
     output = subprocess.check_output([exe, "games"], cwd=stage, env=env, timeout=30)
     if "ZZZ" not in json.loads(output):
         raise RuntimeError("内置读取器未返回预期的游戏列表")
     result = subprocess.check_output([exe, "selftest"], cwd=stage, env=env, timeout=30)
     if json.loads(result).get("ok") is not True:
         raise RuntimeError("内置读取器自检失败")
-    if reader_snapshot() != before:
+    if snapshot() != before:
         raise RuntimeError("内置读取器验证期间修改了程序目录")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="只做隔离构建和检查，不生成发布包")
+    parser.add_argument("--assemble-reader", nargs=2, type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if sys.platform != "win32" or sys.maxsize <= 2**32:
         raise SystemExit("需要 Windows x64 版 Python")
+    if args.assemble_reader:
+        source, root = args.assemble_reader
+        assemble_reader(source, root)
+        handle = KernelRegistry(reader_dir=root).resolve("unity")
+        EngineReader(handle, cwd=source.parent).capabilities()
+        print(f"kernel.json: {len(handle.manifest.files)} files, SHA-256 + protocol v2 OK: {root}")
+        return
     build = ROOT / "build"
     build.mkdir(exist_ok=True)
     if build.resolve() != build:

@@ -52,7 +52,7 @@ internal sealed class QuietErrorLogger : ILogger
     {
         if (loggerEvent == LoggerEvent.Error)
         {
-            Console.Error.WriteLine($"[Error] {message}");
+            Console.Error.WriteLine(Program.Stdio ? "[Error] READER_ERROR" : $"[Error] {message}");
             lock (_lock)
             {
                 if (_recentErrors.Count >= 16) _recentErrors.RemoveAt(0);
@@ -66,10 +66,12 @@ internal sealed class QuietErrorLogger : ILogger
 
 internal static class Program
 {
+    internal static bool Stdio { get; private set; }
+
     public static int Main(string[] args)
     {
-        Console.OutputEncoding = Encoding.UTF8;
-        Console.InputEncoding = Encoding.UTF8;
+        Console.OutputEncoding = new UTF8Encoding(false);
+        Console.InputEncoding = new UTF8Encoding(false);
         CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
         AssemblyLoadContext.Default.Resolving += (context, name) =>
         {
@@ -91,6 +93,14 @@ internal static class Program
             if (!typeof(AssetsManager).Assembly.GetReferencedAssemblies().Any(
                     name => name.Name == typeof(ReaderIo).Assembly.GetName().Name))
                 throw new InvalidDataException("读取器未应用写入隔离策略，请重新构建。");
+            if (args is ["--stdio"])
+            {
+                Stdio = true;
+                var protocol = new ProtocolV2(Console.Out);
+                Console.SetOut(Console.Error); // 上游的 Console.WriteLine 不得进入协议流。
+                protocol.Run();
+                return 0;
+            }
             if (args.Length == 1 && args[0] is "games" or "selftest")
             {
                 var profiles = GameResolver.Profiles.ToDictionary(p => p.ToString(),
@@ -100,11 +110,9 @@ internal static class Program
                     Console.WriteLine(JsonSerializer.Serialize(profiles.Keys));
                     return 0;
                 }
-                CabMapLookup.ValidateBindings();
-                SrAnimationReader.ValidateBindings();
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
-                    ok = true, profiles, bindings = new { CabMapLookup = true, SrAnimationReader = true }
+                    ok = true, profiles, bindings = CheckBindings()
                 }));
                 return 0;
             }
@@ -120,7 +128,7 @@ internal static class Program
                 return 0;
             }
             throw new ArgumentException(
-                "用法：Bridge games | selftest | index <gameRoot> <fileList> <outDir> <specJson> [oldMap] [removeList] | serve <gameRoot> <mapBin> <gameType>");
+                "用法：Bridge --stdio | games | selftest | index <gameRoot> <fileList> <outDir> <specJson> [oldMap] [removeList] | serve <gameRoot> <mapBin> <gameType>");
         }
         catch (Exception ex)
         {
@@ -130,5 +138,12 @@ internal static class Program
             Console.Error.WriteLine(ex.Message);
             return 1;
         }
+    }
+
+    internal static object CheckBindings()
+    {
+        CabMapLookup.ValidateBindings();
+        SrAnimationReader.ValidateBindings();
+        return new { CabMapLookup = true, SrAnimationReader = true };
     }
 }

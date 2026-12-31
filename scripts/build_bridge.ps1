@@ -10,6 +10,19 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $version = (Get-Content -LiteralPath (Join-Path $root 'src\core\VERSION') -Raw).Trim()
 $deps = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'dependencies.json') -Raw | ConvertFrom-Json
 
+function Assert-LocalDirectory([string]$Path, [switch]$CheckChildren) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $item = Get-Item -LiteralPath $Path -Force
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "构建目录异常或被重定向: $Path"
+    }
+    # Windows PowerShell 5.1 的递归删除不能依靠链接本身阻止越界。
+    if ($CheckChildren -and (Get-ChildItem -LiteralPath $Path -Force -Recurse -Attributes ReparsePoint |
+            Select-Object -First 1)) {
+        throw "构建目录中存在重解析点: $Path"
+    }
+}
+
 function Get-Dependency($Spec, [string]$LocalFile) {
     $archive = $LocalFile
     if (-not $archive) {
@@ -35,6 +48,8 @@ function Get-Dependency($Spec, [string]$LocalFile) {
 $readerArchive = Get-Dependency $deps.reader $ReaderZip
 if ($PackageStage) {
     $PackageStage = (Resolve-Path -LiteralPath $PackageStage).Path
+    Assert-LocalDirectory (Join-Path $root 'build')
+    Assert-LocalDirectory $PackageStage
     if ((Split-Path -Parent $PackageStage) -ne (Join-Path $root 'build') -or
         (Get-ChildItem -LiteralPath $PackageStage -Force)) {
         throw '发布构建需要 build 下单独的空暂存目录。'
@@ -42,7 +57,8 @@ if ($PackageStage) {
     $runtimeArchive = Get-Dependency $deps.runtime
     $output = $PackageStage
 } else {
-    & (Join-Path $PSScriptRoot 'clean.ps1') -IncludeReaders
+    Assert-LocalDirectory (Join-Path $root 'build') -CheckChildren
+    & (Join-Path $PSScriptRoot 'clean.ps1')
     $output = $root
 }
 
@@ -54,14 +70,23 @@ if (-not (Test-Path -LiteralPath (Join-Path $root 'src\gui\assets\app.ico')) -or
 }
 
 $readerDir = Join-Path $output 'readers\AnimeStudio'
-$readerBin = Join-Path $readerDir 'bin'
 $cacheDir = Join-Path $output 'build\dotnet-cache'
+$upstream = Join-Path $cacheDir 'upstream'
+$readerBin = Join-Path $upstream 'bin'
 $bridgeProject = Join-Path $root 'src\bridge\GameArkive.Bridge.csproj'
 
-New-Item -ItemType Directory -Path $readerDir, $cacheDir -Force | Out-Null
+# 只替换此构建的输出，不清理同级的其他内核。
+Assert-LocalDirectory (Split-Path -Parent $readerDir)
+Assert-LocalDirectory $readerDir -CheckChildren
+if (Test-Path -LiteralPath $readerDir) {
+    $resolved = (Resolve-Path -LiteralPath $readerDir).Path
+    if ($resolved -ne (Join-Path $root 'readers\AnimeStudio')) { throw "读取器路径异常: $resolved" }
+    Remove-Item -LiteralPath $resolved -Recurse -Force
+}
+New-Item -ItemType Directory -Path $upstream -Force | Out-Null
 
 Write-Host '正在解压 AnimeStudio 读取器...'
-Expand-Archive -LiteralPath $readerArchive -DestinationPath $readerDir -Force
+Expand-Archive -LiteralPath $readerArchive -DestinationPath $upstream -Force
 if ($PackageStage) {
     Expand-Archive -LiteralPath $runtimeArchive -DestinationPath (Join-Path $output 'runtime')
 }
@@ -106,19 +131,25 @@ try {
     }
     dotnet (Join-Path $policy 'ReaderPolicy.dll') $readerBin
     if ($LASTEXITCODE -ne 0) { throw '读取器写入策略应用失败。' }
+
+    # 开发版和便携版使用同一份运行文件白名单；只对应用策略后的最终字节计算摘要。
+    python -B (Join-Path $PSScriptRoot 'build_portable.py') --assemble-reader $upstream $readerDir
+    if ($LASTEXITCODE -ne 0) { throw '读取器清单生成或验证失败。' }
 }
 finally {
     foreach ($key in $previous.Keys) {
         [Environment]::SetEnvironmentVariable($key, $previous[$key], 'Process')
     }
     if (-not $PackageStage -and (Test-Path -LiteralPath $cacheDir)) {
+        Assert-LocalDirectory (Join-Path $root 'build')
+        Assert-LocalDirectory $cacheDir -CheckChildren
         $resolved = (Resolve-Path -LiteralPath $cacheDir).Path
         if ($resolved -ne (Join-Path $root 'build\dotnet-cache')) { throw "缓存路径异常: $resolved" }
         Remove-Item -LiteralPath $resolved -Recurse -Force
     }
 }
 
-$bridgeExe = Join-Path $readerBin 'GameArkive.Bridge.exe'
+$bridgeExe = Join-Path $readerDir 'bin\GameArkive.Bridge.exe'
 if (-not (Test-Path -LiteralPath $bridgeExe)) {
     throw "未生成目标可执行文件: $bridgeExe"
 }

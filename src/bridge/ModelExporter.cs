@@ -21,7 +21,8 @@ internal static partial class ServeEngine
         set.Add(offset);
     }
 
-    private static object HandleExportFbx(JsonElement req, string gameRoot, Game game, CabMapLookup cabIndex)
+    private static object HandleExportFbx(JsonElement req, string gameRoot, Game game, CabMapLookup cabIndex,
+        Action<string, int> progress, HashSet<string>? files)
     {
         var modelRel = req.GetProperty("model_source").GetString()!;
         var modelCab = ReadOptionalString(req, "model_cab");
@@ -85,12 +86,12 @@ internal static partial class ServeEngine
         var sw = System.Diagnostics.Stopwatch.StartNew();
         long tIndex = 0, tDeps = 0, tConvert = 0, tTex = 0, tFbx = 0;
 
-        EmitProgress("读取模型…", 12);
+        progress("读取模型…", 12);
         Directory.CreateDirectory(outDir);
         tIndex = sw.ElapsedMilliseconds;
 
         // ==================== 阶段 1：轻量元数据依赖发现 ====================
-        EmitProgress("读取模型…", 22);
+        progress("读取模型…", 22);
         var plan = DiscoverModel(game, cabIndex, modelPath, modelId, modelOffset, auxOffsets, modelCab, animOnly,
             clipPath, clipId, clipOffset, baseClipPath, baseClipId, baseClipOffset, extraClipRefs, includeShapes, clipCab, baseCab,
             skipExternalShaders: SkipShaderPrograms(game, req));
@@ -102,7 +103,7 @@ internal static partial class ServeEngine
         }
 
         // ==================== 阶段 2：单次干净原生 LoadFiles + 导出 ====================
-        EmitProgress(animOnly ? "加载动作…" : "加载模型…", 38);
+        progress(animOnly ? "加载动作…" : "加载模型…", 38);
 
         bool staticMesh = clipId == null && req.TryGetProperty("static_mesh", out var sm) && sm.GetBoolean();
 
@@ -203,7 +204,7 @@ internal static partial class ServeEngine
         try
         {
             tDeps = sw.ElapsedMilliseconds;
-            EmitProgress(animOnly ? "加载动作…" : "加载模型…", 54);
+            progress(animOnly ? "加载动作…" : "加载模型…", 54);
 
             var model = Find<GameObject>(finalMgr, modelPath, modelId, modelCab)
                 ?? throw new InvalidOperationException(WithLoggerHint("资源包中未找到选定模型。"));
@@ -245,7 +246,7 @@ internal static partial class ServeEngine
             // 兜底：若初次转换无网格或仍为纯低模，且尚未并入 aux_cabs，则补齐 aux_cabs 后单次干净重载
             if ((!animOnly || includeShapes) && !plan.AuxIncluded && auxOffsets.Count > 0 && (scene == null || scene.MeshList.Count == 0 || IsLodOnlyScene(scene)))
             {
-                EmitProgress("加载模型…", 60);
+                progress("加载模型…", 60);
                 plan.IncludeAux(auxOffsets);
                 finalMgr.Clear();
                 finalMgr = plan.Load(game, cabIndex);
@@ -303,10 +304,11 @@ internal static partial class ServeEngine
             {
                 if (texture.Name != Path.GetFileName(texture.Name) || texture.Name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
                     throw new InvalidDataException("贴图名称包含非法文件名字符。");
+                ReaderIo.RejectLinks(Path.Combine(outDir, texture.Name));
             }
             tTex = sw.ElapsedMilliseconds;
 
-            EmitProgress(animOnly ? "加载动作…" : "加载模型…", 82);
+            progress(animOnly ? "加载动作…" : "加载模型…", 82);
             if (motionOnly)
             {
                 WritePreviewMotion(outputFbx, scene.AnimationList[0]);
@@ -340,6 +342,7 @@ internal static partial class ServeEngine
 
             var writtenFiles = scene.TextureList.Select(t => t.Name)
                 .Where(n => IsValidPngFile(Path.Combine(outDir, n))).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            files?.UnionWith(writtenFiles);
             var exportedTextureCount = writtenFiles.Count;
             var lodOnly = report.LodOnly && report.Meshes > 0;
             var durationSec = clip?.m_MuscleClip != null

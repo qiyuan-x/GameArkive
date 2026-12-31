@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import threading
 import time
@@ -14,8 +13,8 @@ from collections import Counter, deque
 from contextlib import contextmanager
 from pathlib import Path
 
-from .bridge_daemon import _BRIDGE_JOB
 from .contracts import read_json, stable_id, stamp, write_json
+from .engine_reader import EngineReader
 from .fs_utils import is_reparse
 
 
@@ -121,12 +120,9 @@ class ScanRunner:
             if self._scan_owner is None or self._committing or (task_id is not None and task_id != self._scan_id):
                 return False
             self._cancelled = True
-            proc = self._active_scan
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            reader = self._active_scan
+        if reader is not None:
+            reader.cancel()
             return True
         return bool(self.progress)
 
@@ -135,7 +131,7 @@ class ScanRunner:
             if self._cancelled or self._closed:
                 raise RuntimeError("已取消扫描。")
 
-    def _run_scan_bridge(self, args: list, cwd: Path, log: Path) -> None:
+    def _run_scan_bridge(self, args: list, cwd: Path, log: Path) -> dict:
         env = self.reader_environment()
         # 大批量反序列化会分配许多短命对象。仅扫描子进程使用分堆回收，不影响常驻预览。
         cores = os.cpu_count() or 1
@@ -144,59 +140,44 @@ class ScanRunner:
             env.setdefault("DOTNET_GCHeapCount", str(min(4, cores // 2)))
 
         samples = deque()
-        with log.open("wb") as stream:
-            with self._proc_lock:
-                if self._closed or self._cancelled:
-                    raise RuntimeError("已取消扫描。")
-                process = subprocess.Popen(
-                    [str(self.exe), *map(str, args)],
-                    cwd=cwd,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                _BRIDGE_JOB.assign(process)
-                self._active_scan = process
-            with process:
-                try:
-                    if process.stdout:
-                        for line in process.stdout:
-                            stream.write(line)
-                            m_prog = PROGRESS_RE.match(line)
-                            if m_prog:
-                                done = int(m_prog[1])
-                                total = int(m_prog[2])
-                                matched = int(m_prog[3])
-                                rate = _recent_rate(samples, time.monotonic(), done)
-                                eta = int((total - done) / rate) if rate > 0 and total > done else 0
-                                self.progress = {
-                                    "phase": "reading",
-                                    "done": done,
-                                    "total": total,
-                                    "matched": matched,
-                                    "rate": rate,
-                                    "eta": eta,
-                                }
-                                continue
-                            m_phase = PHASE_RE.match(line)
-                            if m_phase:
-                                self.progress = {"phase": m_phase[1].decode("ascii", "ignore")}
-                    status = process.wait()
-                finally:
-                    with self._proc_lock:
-                        was_cancelled = self._cancelled
-                        self._active_scan = None
 
-        if was_cancelled:
-            raise RuntimeError("已取消扫描。")
-        if status:
-            with log.open("rb") as stream:
-                stream.seek(max(log.stat().st_size - 4000, 0))
-                lines = stream.read().decode("utf-8", errors="replace").splitlines()
-            hint = next((s for s in reversed(lines) if s.strip()), f"退出码 {status}")
-            raise RuntimeError(f"扫描失败：{hint}")
+        def progress(frame):
+            stage = frame.get("stage")
+            if stage != "index":
+                self.progress = {"phase": stage}
+                return
+            done, total = frame["done"], frame["total"]
+            rate = _recent_rate(samples, time.monotonic(), done)
+            self.progress = {
+                "phase": "reading", "done": done, "total": total, "matched": frame["matched"],
+                "rate": rate, "eta": int((total - done) / rate) if rate > 0 and total > done else 0,
+            }
+
+        def resolve():
+            self.check_cancelled()
+            return self.kernel_handle()
+
+        # 保留旧扫描桩的位置参数；子进程只接收协议字段。
+        _, source, selection, out, spec, *delta = args
+        reader = EngineReader(resolve, env=env, cwd=cwd)
+        with self._proc_lock:
+            if self._closed or self._cancelled:
+                raise RuntimeError("已取消扫描。")
+            self._active_scan = reader
+        try:
+            result = reader.index(
+                source, profile=read_json(spec)["game_type"], out=out, generation=self._scan_id,
+                selection=str(selection), spec=str(spec), previous=str(delta[0]) if delta else None,
+                removed=str(delta[1]) if delta else None, on_progress=progress,
+            )
+            if Path(result["candidate"]) != cwd / "catalog.json":
+                raise RuntimeError("读取器未返回指定候选索引。")
+            write_json(log, {"status": result["status"], "diagnostics": result["diagnostics"]})
+            return result
+        finally:
+            with self._proc_lock:
+                self._active_scan = None
+            self.check_cancelled()
 
     @contextmanager
     def publish_catalog(self, library_id: str, staged: Path):
@@ -338,7 +319,7 @@ class ScanRunner:
 
                 self.progress = {"phase": "reading", "done": 0, "total": len(to_scan_paths), "matched": 0, "rate": 0, "eta": 0}
                 self.check_cancelled()
-                self._run_scan_bridge(bridge_args, temp, temp / "scan.log")
+                scan = self._run_scan_bridge(bridge_args, temp, temp / "scan.log")
                 self.check_cancelled()
 
                 raw_out = temp / "catalog.json"
@@ -350,6 +331,10 @@ class ScanRunner:
                 if raw_data.get("MeshSchema") != MESH_SCHEMA or raw_data.get("ScanSchema") != SCAN_SCHEMA:
                     raise RuntimeError("读取器版本不匹配，请重新编译 Bridge 后更新游戏库。")
                 outcomes, failed = _scan_outcomes(raw_data, to_scan_rel)
+                if scan is not None:
+                    status = "ok" if not failed else "failed" if len(failed) == len(to_scan_rel) else "partial"
+                    if scan["status"] != status or sorted(scan["failed_sources"]) != sorted(failed):
+                        raise RuntimeError("SOURCE_INCOMPLETE: 读取器终态与候选索引不一致。")
                 complete = outcomes.keys() - failed
                 if failed and (len(failed) == len(to_scan_rel) or (saved_catalog.exists() and not use_incremental)):
                     raise RuntimeError(f"{len(failed)} 个资源包无法读取，原索引未改动：{min(failed)}")

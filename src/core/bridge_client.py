@@ -9,13 +9,16 @@ import stat
 import sys
 import threading
 from collections import deque
+from copy import deepcopy
 from pathlib import Path
 from weakref import WeakValueDictionary
 
 # 保留旧模块的工具函数、缓存版本和扫描常量导入路径。
 from .bridge_daemon import BridgeDaemon, _BRIDGE_JOB
 from .contracts import IMAGE_EXT, read_json, scoped, stable_id, stamp, write_json
+from .engine_reader import EngineReader
 from .fs_utils import _linked, is_reparse
+from .kernel_registry import KernelHandle, KernelRegistry
 from .preview_cache import PREVIEW_CACHE_SCHEMA, TEXTURE_LABELS, PreviewCache
 from .scan_runner import MESH_SCHEMA, PHASE_RE, PROGRESS_RE, SCAN_SCHEMA, ScanRunner, _recent_rate
 from .texture_queue import TextureQueue
@@ -44,7 +47,7 @@ def _dir_bytes(path: Path) -> int:
 
 
 class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
-    """通用资源读取与按游戏隔离缓存引擎（零游戏硬编码，底层直连 AnimeStudio 原生能力）。"""
+    """兼容现有游戏库、扫描与预览调用的读取器外观。"""
 
     def __init__(self, home: Path, reader_dir: Path | None = None):
         self.home = Path(home).resolve()
@@ -52,7 +55,12 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
         self.libraries_root = self._storage_path("data/libraries")
         self.thumbs = self._storage_path("data/thumbs_sample")
         resources = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else self.home
-        self.reader_dir = Path(reader_dir).resolve() if reader_dir else resources / "readers" / "AnimeStudio"
+        self.registry = KernelRegistry(resources, reader_dir=reader_dir, data_dir=self.data)
+        self._engine = None if reader_dir is not None else "unity"
+        self._cap_lock = threading.Lock()
+        self._cap_key = self._capabilities = None
+        # 仅保留旧工具查询路径的属性；启动始终使用注册表认证后的入口。
+        self.reader_dir = self.registry.reader_dir or resources / "readers" / "AnimeStudio"
         self.exe = self.reader_dir / "bin" / "GameArkive.Bridge.exe"
         self.runtime = resources / "runtime"
         self.progress: dict = {}
@@ -118,8 +126,24 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
         if self._tex_worker:
             self._tex_worker.join(timeout=3)
 
+    def kernel_handle(self) -> KernelHandle:
+        return self.registry.resolve(self._engine)
+
+    def capabilities(self) -> dict:
+        with self._cap_lock:
+            handle = self.kernel_handle()
+            key = (handle.root, handle.manifest_sha256)
+            if self._cap_key != key:
+                reader = EngineReader(handle, env=self.reader_environment, cwd=self.data / "temp")
+                self._capabilities = reader.capabilities()
+                self._cap_key = key
+            return deepcopy(self._capabilities)
+
     def reader_ready(self) -> bool:
-        return self.exe.is_file()
+        try:
+            return not self._closed and bool(self.capabilities())
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     def validate_game_root(self, value: str | Path) -> Path:
         raw = str(value).strip().strip('"')
@@ -138,10 +162,8 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
 
     def reader_environment(self) -> dict[str, str]:
         bundled_runtime = (self.runtime / "host" / "fxr").is_dir()
-        if getattr(sys, "frozen", False) and (not self.exe.is_file() or not bundled_runtime):
-            raise RuntimeError("内置读取器或运行时缺失，请重新解压完整的 GameArkive 发布包。")
-        if not self.exe.is_file():
-            raise RuntimeError(f"缺少读取器：{self.exe}，请先运行 scripts\\build_bridge.ps1。")
+        if getattr(sys, "frozen", False) and not bundled_runtime:
+            raise RuntimeError("内置运行时缺失，请重新解压完整的 GameArkive 发布包。")
         temp_dir = self._storage_path("data/temp")
         temp_dir.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()

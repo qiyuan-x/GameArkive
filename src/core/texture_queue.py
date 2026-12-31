@@ -156,6 +156,7 @@ class TextureQueue:
                 **options,
                 "skip_external_shaders": bool(model.get("skip_external_shaders")),
                 "cmd": "export_textures_only",
+                "entry_ref": model["id"],
                 "model_source": model["source"],
                 "model_id": str(model["path_id"]),
                 "model_offset": str(model.get("offset", -1)),
@@ -171,6 +172,8 @@ class TextureQueue:
         if failed and not res.get("diagnostics", {}).get("unresolved_refs"):
             raise RuntimeError(f"{failed} 张贴图未能解码。")
         files = res.get("files")
+        if "artifact" in res:
+            files = [row["path"] for row in res["artifact"]["files"]]
         if files is None:
             files = sorted(p.name for p in folder.glob("*.png") if p.is_file())
         written = [name for name in files if scoped(folder, name).is_file()]

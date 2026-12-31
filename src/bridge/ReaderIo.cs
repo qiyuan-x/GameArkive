@@ -1,8 +1,18 @@
 namespace GameArkive.Bridge;
 
-// 仅供构建时绑定到 AnimeStudio 的三个入口，参数及返回值与原调用点一致。
+// 读取器路径检查与构建时注入的三个上游 I/O 入口。
 public static class ReaderIo
 {
+    internal static void RejectLinks(string path)
+    {
+        for (string? p = path; p != null; p = Path.GetDirectoryName(p))
+        {
+            var attrs = new FileInfo(p).Attributes;
+            if (attrs != (FileAttributes)(-1) && attrs.HasFlag(FileAttributes.ReparsePoint))
+                throw new ArgumentException("路径被重定向。");
+        }
+    }
+
     // 上游只在读取密钥表时登记这两个类型。保留路由身份，不启用密钥。
     public static List<List<string>> ProfileNames() =>
         [["PGR_GLB_KR", "PGR_GLB_KR", ""], ["PGR_CN_JP_TW", "PGR_CN_JP_TW", ""]];

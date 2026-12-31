@@ -96,6 +96,7 @@ internal static partial class ServeEngine
             foreach (var kv in allTextures)
             {
                 var dst = Path.Combine(outDir, kv.Key);
+                ReaderIo.RejectLinks(dst);
                 if (IsValidPngFile(dst))
                     skipped++;
                 else
@@ -110,7 +111,7 @@ internal static partial class ServeEngine
                     kv =>
                     {
                         var dst = Path.Combine(outDir, kv.Key);
-                        var tmp = dst + $".{Environment.CurrentManagedThreadId}.part";
+                        var tmp = dst + $".{Guid.NewGuid():N}.part";
                         try
                         {
                             using var image = kv.Value.ConvertToImage(true);
@@ -126,7 +127,8 @@ internal static partial class ServeEngine
                                 Interlocked.Increment(ref failed);
                                 return;
                             }
-                            File.WriteAllBytes(tmp, bytes);
+                            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write))
+                                stream.Write(bytes);
                             File.Move(tmp, dst, overwrite: true);
                             Interlocked.Increment(ref decoded);
                         }

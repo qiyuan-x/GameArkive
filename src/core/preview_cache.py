@@ -195,6 +195,8 @@ class PreviewCache:
             pending = target_fbx.with_suffix(".pending" + target_fbx.suffix)
             payload = {
                 "cmd": "export_fbx",
+                "entry_ref": clip["id"] if anim_only and clip else model["id"],
+                "model_ref": model["id"],
                 **options,
                 "model_source": model["source"],
                 "model_id": str(model["path_id"]),
@@ -302,6 +304,7 @@ class PreviewCache:
         try:
             self.daemon.request(game_path, maps_bin, game_type, {
                 "cmd": "export_image",
+                "entry_ref": item["id"],
                 "source": item["source"],
                 "path_id": str(item["path_id"]),
                 "offset": str(item.get("offset", -1)),

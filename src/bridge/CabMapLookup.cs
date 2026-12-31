@@ -157,7 +157,7 @@ internal sealed class CabMapLookup
             throw new InvalidDataException("CABMap 包含尾部数据。");
     }
 
-    private static string ResolvePath(string root, string relative)
+    internal static string ResolvePath(string root, string relative)
     {
         var parts = relative.Split('/', '\\');
         if (Path.IsPathRooted(relative) || relative.Contains(':') ||
