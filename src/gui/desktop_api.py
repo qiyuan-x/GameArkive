@@ -16,6 +16,8 @@ class Api:
     def __init__(self, library: LibraryService, site: PreviewSite, webview_module):
         self._library = library
         self._site = site
+        if site is not None:
+            self._library.bridge.forget_folder = site.forget_folder
         self._webview = webview_module
         self._window = None
         self._allowed_reveal_roots: set[Path] = set()
@@ -77,7 +79,6 @@ class Api:
 
     def remove_library(self, library_id):
         config = self._library.remove_library(library_id)
-        self._site.forget_folder(self._library.bridge.library_dir(library_id))
         return self._attach_library_icons(config)
 
     def set_sidebar_collapsed(self, collapsed):
@@ -87,7 +88,12 @@ class Api:
         return self._library.detect_directory(folder)
 
     def _apply_thumb_info(self, item: dict, info: dict) -> dict:
-        item["thumb_url"] = self._site.register_image(info["path"], info["updated_at"]) if info["path"] else ""
+        try:
+            item["thumb_url"] = self._site.register_image(info["path"], info["updated_at"]) if info["path"] else ""
+        except (OSError, ValueError):
+            # 搜索结束后封面可能刚被单卡刷新或清理。
+            item["thumb_url"] = ""
+            info = {"ready": False, "stale": True, "has_textures": False}
         item["thumb_ready"] = info["ready"]
         item["thumb_stale"] = info["stale"]
         item["thumb_has_textures"] = info["has_textures"]
@@ -133,15 +139,13 @@ class Api:
         return self._library.entity_detail(entity_id)
 
     def preview(self, entity_id, model_id=None, action_id=None, all_textures=False, force_refresh=False, background=False):
-        fbx_file, action_name, textures = self._library.preview(
-            entity_id,
-            model_id,
-            action_id,
-            all_textures=bool(all_textures),
-            force_refresh=bool(force_refresh),
-            background=bool(background),
-        )
-        token, fbx_url = self._site.register(fbx_file)
+        with self._library._asset_lock:
+            context = self._library.thumb_context(entity_id, model_id)
+            fbx_file, action_name, textures = self._library.preview(
+                entity_id, model_id, action_id, all_textures=bool(all_textures),
+                force_refresh=bool(force_refresh), background=bool(background),
+            )
+            token, fbx_url = self._site.register(fbx_file)
         tex_items = [{**tex, "url": self._site.texture_url(token, tex["name"])} for tex in textures]
         manifest = self._library.bridge.texture_manifest(fbx_file) or {}
         complete, pending = self._library.bridge.full_textures_state(
@@ -149,6 +153,7 @@ class Api:
         error = self._library.bridge.texture_error(fbx_file.parent)
         return {
             "url": fbx_url,
+            "thumb_context": context,
             **self._library.bridge.extraction_info(fbx_file),
             "action": action_name,
             "textures": tex_items,
@@ -203,8 +208,13 @@ class Api:
     def preview_progress(self):
         return self._library.bridge.preview_progress
 
-    def save_thumb(self, entity_id, data_url, has_textures=True, degraded=False):
-        info = self._library.save_3d_thumb(entity_id, data_url, has_textures=bool(has_textures), degraded=bool(degraded))
+    def save_thumb(self, entity_id, data_url, has_textures=True, degraded=False, context=None):
+        if context is not None and (not isinstance(context, dict) or set(context) != {
+            "library_id", "revision", "model_id", "thumb_fingerprint"
+        } or not all(isinstance(v, str) for v in context.values())):
+            raise ValueError("封面版本信息无效。")
+        info = self._library.save_3d_thumb(entity_id, data_url, has_textures=bool(has_textures),
+                                           degraded=bool(degraded), **(context or {}))
         return {
             "url": self._site.register_image(info["path"], info["updated_at"]),
             "ready": info["ready"],
@@ -282,22 +292,25 @@ class Api:
         return self._attach_library_icons(self._library.set_theme(theme))
 
     def sync_directory(self, folder=None, scopes=None, adapter_id=None):
-        return self._attach_library_icons(self._library.sync_directory(folder, scopes, adapter_id=adapter_id))
+        result = self._library.sync_directory(folder, scopes, adapter_id=adapter_id)
+        return self._attach_library_icons(result)
 
-    def cancel_sync(self):
-        return {"cancelled": self._library.bridge.cancel()}
+    def cancel_sync(self, task_id=None):
+        return {"cancelled": self._library.bridge.cancel(task_id)}
 
     def scan_progress(self):
-        return self._library.bridge.progress
+        bridge = self._library.bridge
+        with bridge._proc_lock:
+            return {**bridge.progress, "task_id": bridge._scan_id} if bridge.progress else {}
 
     def cache_usage(self):
         return self._library.cache_usage()
 
+    def prune_stale_cache(self, library_id=None):
+        return self._library.prune_stale_cache(library_id)
+
     def clear_cache(self, all_libraries=False):
         config = self._library.clear_cache(all_libraries is True)
-        if all_libraries is True:
-            self._site.forget_folder(self._library.bridge.libraries_root)
-            self._site.forget_folder(self._library.bridge.thumbs)
         return self._attach_library_icons(config)
 
     def open_cache_dir(self):

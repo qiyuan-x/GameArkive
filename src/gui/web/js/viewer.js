@@ -1,3 +1,5 @@
+import { collectAtlases } from './preview_materials.mjs';
+import { modalOpen } from './api.js';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
@@ -157,7 +159,13 @@ export class ModelViewer {
     this.controls.enableDamping = true;
     this.controls.enablePan = true;
     this.controls.dampingFactor = 0.09;
+    this._onFrame = now => {
+      this._frameId = null;
+      this.tick(now);
+    };
+    this.controls.addEventListener('change', () => this.requestRender());
     this.controls.addEventListener('start', () => {
+      this.requestRender();
       if (this._uiCam) {
         this._uiCam.active = false;
         this._uiCam.userOverride = true;
@@ -197,7 +205,13 @@ export class ModelViewer {
 
     this.sizeWatch = new ResizeObserver(() => this.resize());
     this.sizeWatch.observe(frame);
-    this.renderer.setAnimationLoop(now => this.tick(now));
+    this._syncVisibility = () => this.setSuspended(document.hidden || modalOpen());
+    document.addEventListener('visibilitychange', this._syncVisibility);
+    this.modalWatch = new MutationObserver(this._syncVisibility);
+    for (const modal of document.querySelectorAll('.modal-backdrop')) {
+      this.modalWatch.observe(modal, { attributes: true, attributeFilter: ['hidden'] });
+    }
+    this._syncVisibility();
     this.resize();
   }
 
@@ -340,12 +354,12 @@ export class ModelViewer {
     if (this.suspended === next) return;
     this.suspended = next;
     this.previous = null;
-    if (this.suspended) {
-      this.renderer.setAnimationLoop(null);
+    if (next) {
+      if (this._frameId != null) cancelAnimationFrame(this._frameId);
+      this._frameId = null;
     } else {
-      this.renderer.setAnimationLoop(now => this.tick(now));
       this.resize();
-      this.draw();
+      this.requestRender();
     }
   }
 
@@ -401,6 +415,7 @@ export class ModelViewer {
     const w = this.frame.clientWidth;
     const h = this.frame.clientHeight;
     if (!w || !h) return;
+    this.requestRender();
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     if (this._stageBgTex) rendererFor(this.adapterId).fitStage?.(this._stageBgTex, this.camera.aspect);
@@ -464,14 +479,11 @@ export class ModelViewer {
         for (const m of Array.isArray(mOrList) ? mOrList : [mOrList]) {
           if (!m?.isMaterial) continue;
           extraMats.add(m);
-          for (const val of Object.values(m)) {
-            if (val?.isTexture) extraTex.add(val);
-          }
         }
       }
     }
     this.toonMaterials.clear();
-    this.materialTextures.clear();
+    collectAtlases(this.materialTextures, extraTex);
     this.previewTextures = [];
     this.rawMaterials.clear();
     this.outlineMeshes.clear();
@@ -488,11 +500,11 @@ export class ModelViewer {
     this.stageAlignGroup.position.set(0, 0, 0);
     this.stageAlignGroup.quaternion.identity();
     this.stageAlignGroup.scale.set(1, 1, 1);
-    releaseObject(this.model);
-    for (const m of extraMats) m.dispose?.();
-    for (const t of extraTex) t.dispose?.();
+    releaseObject(this.model, extraMats, extraTex,
+      new Set([this.clayMaterial, this.clayWireMaterial, this.wireMaterial]));
     this.renderer?.renderLists?.dispose?.();
     this.model = null;
+    this.requestRender();
     this.action = null;
     this.mixer = null;
     this.report();
@@ -518,9 +530,16 @@ export class ModelViewer {
         onProgress?.('加载模型…', Math.round(72 + ratio * 14));
       }
     });
-    if (!managerPending) resolveManager();
-    onProgress?.('加载贴图…', 90);
-    await waitModelTexturesReady(model, managerDone);
+    try {
+      if (!managerPending) resolveManager();
+      if (version === this.serial) {
+        onProgress?.('加载贴图…', 90);
+        await waitModelTexturesReady(model, managerDone);
+      }
+    } catch (error) {
+      releaseObject(model);
+      throw error;
+    }
     if (version !== this.serial) {
       releaseObject(model);
       return false;
@@ -550,6 +569,9 @@ export class ModelViewer {
         if (!current()) return false;
         onProgress?.('绘制首帧…', 99);
       }
+    } catch (error) {
+      if (version === this.serial) this.clear();
+      throw error;
     } finally {
       if (version === this.serial) this.preparing = false;
     }
@@ -704,7 +726,9 @@ export class ModelViewer {
     const current = () => version === this.serial;
     return loadSurfaceMaps(profile, this.meshItems, node => this.toonMaterials.get(node),
       this.previewTextures, this.materialTextures, current,
-      upload || textureUploader(this.renderer, current, true));
+      upload || textureUploader(this.renderer, current, true)).then(() => {
+      if (current()) this.requestRender();
+    });
   }
 
   _syncStowedMeshes() {
@@ -734,7 +758,7 @@ export class ModelViewer {
     const savedGrid = this.floor ? this.floor.visible : false;
     const savedSkel = this.skeletonHelper ? this.skeletonHelper.visible : false;
     const savedGizmo = this.moveGizmo ? this.moveGizmo.visible : false;
-    const savedBg = this.scene.background ? this.scene.background.clone() : null;
+    const savedBg = this.scene.background;
     const savedW = this.frame.clientWidth;
     const savedH = this.frame.clientHeight;
 
@@ -764,7 +788,7 @@ export class ModelViewer {
       if (this.moveGizmo) this.moveGizmo.visible = savedGizmo;
       if (this.renderMode !== savedMode) this._applyRenderMode(savedMode);
       else this._syncOutlineVisibility();
-      if (savedBg) this.scene.background = savedBg;
+      this.scene.background = savedBg;
       if (savedW && savedH) this.renderer.setSize(savedW, savedH, false);
       this.camera.fov = savedFov;
       this.camera.aspect = savedAspect;
@@ -777,9 +801,18 @@ export class ModelViewer {
   }
 
   draw() {
-    if (this.suspended || this.preparing) return;
+    this.requestRender();
+  }
+
+  requestRender() {
+    this._dirty = true;
+    if (this.suspended || this.preparing || this._frameId != null || !this._onFrame) return;
+    this._frameId = requestAnimationFrame(this._onFrame);
+  }
+
+  _drawFrame() {
     if (this.frame.clientWidth && this.frame.clientHeight) {
-      this.controls.update();
+      if (this.controls.update()) this.requestRender();
       if (this._uiCam.active && this._uiCam.roll) this.camera.rotateZ(this._uiCam.roll);
       if (this.skeletonHelper && this.showSkeleton) {
         this.skeletonHelper.update();
@@ -798,6 +831,9 @@ export class ModelViewer {
       this.previous = null;
       return;
     }
+    const animated = this.playing && this.duration > 0;
+    if (!this._dirty && !animated && !this._dragState && !this._cameraMoving()) return;
+    this._dirty = false;
     const delta = this.previous === null ? 0 : Math.min(0.08, (now - this.previous) / 1000);
     this.previous = now;
     if (!this.frame.clientWidth || !this.frame.clientHeight) return;
@@ -822,7 +858,9 @@ export class ModelViewer {
       }
     }
     this._updateUpgradeCamera(delta || 1 / 60);
-    this.draw();
+    this._drawFrame();
+    if (animated || this._dragState || this._cameraMoving()) this.requestRender();
+    if (!this._dirty) this.previous = null;
     if (this.playing && (!this.lastReport || now - this.lastReport > 45)) {
       this.lastReport = now;
       this.report();
@@ -830,8 +868,9 @@ export class ModelViewer {
   }
 
   dispose() {
-    this.suspended = true;
-    this.renderer.setAnimationLoop(null);
+    this.setSuspended(true);
+    this.modalWatch.disconnect();
+    document.removeEventListener('visibilitychange', this._syncVisibility);
     this.clear();
     this._disposeStageBackdrop();
     if (this.floor) {

@@ -29,6 +29,7 @@ class ParallelThumbRefresher {
     this.renderChain = Promise.resolve();
     this.epoch = 0;
     this._disposeTimer = null;
+    this._pauseVersion = 0;
     this._paused = false;
     this._resumeResolvers = [];
     this._batch = {
@@ -78,6 +79,7 @@ class ParallelThumbRefresher {
   pause() {
     if (this._paused) return;
     this._paused = true;
+    this._pauseVersion++;
     this._disposeRendererNow();
     if (this._batch.running) {
       this._batch.paused = true;
@@ -169,7 +171,7 @@ class ParallelThumbRefresher {
         return { ...this._batch, cancelled: true };
       }
       // 若暂停期间用户在 3D 查看器中已自动生成该卡片封面，则跳过不重复生成
-      if (item.thumb_degraded || (skipReady && item.thumb_ready)) {
+      if (skipReady && (item.thumb_degraded || item.thumb_ready)) {
         this._batch.done += 1;
         this._batch.remaining = Math.max(0, this._batch.total - this._batch.done);
         this._batch.ok += 1;
@@ -204,10 +206,11 @@ class ParallelThumbRefresher {
     return summary;
   }
 
-  async _ensureRenderer() {
+  async _ensureRenderer(epoch) {
     this._cancelDisposeTimer();
     if (!this.renderer) {
       const { ThumbRenderer } = await import('./viewer.js');
+      if (epoch !== this.epoch || this._paused) return null;
       this.renderer = new ThumbRenderer(320, 440);
     }
     return this.renderer;
@@ -303,14 +306,25 @@ class ParallelThumbRefresher {
               return;
             }
             const renderRes = await this._enqueueRender(async () => {
-              await this._waitIfPaused(myEpoch);
-              if (myEpoch !== this.epoch) return null;
-              const renderer = await this._ensureRenderer();
-              return renderer.renderSidePortrait(preview.url, shaderMode, {
-                materials: preview.materials,
-                textures: preview.textures,
-                adapterId: state.config?.adapter,
-              });
+              while (myEpoch === this.epoch) {
+                await this._waitIfPaused(myEpoch);
+                if (myEpoch !== this.epoch) return null;
+                const version = this._pauseVersion;
+                const renderer = await this._ensureRenderer(myEpoch);
+                if (myEpoch !== this.epoch) return null;
+                if (this._paused || version !== this._pauseVersion) continue;
+                try {
+                  const result = await renderer.renderSidePortrait(preview.url, shaderMode, {
+                    materials: preview.materials,
+                    textures: preview.textures,
+                    adapterId: state.config?.adapter,
+                  });
+                  if (version === this._pauseVersion) return result;
+                } catch (error) {
+                  if (version === this._pauseVersion) throw error;
+                }
+              }
+              return null;
             });
 
             if (myEpoch !== this.epoch || !renderRes?.dataUrl) {
@@ -321,7 +335,7 @@ class ParallelThumbRefresher {
 
             const degraded = degradedPreview(preview);
             const hasTextures = !degraded && Boolean(preview.has_textures || renderRes.hasMappedTexture);
-            const saved = await api('save_thumb', item.id, renderRes.dataUrl, hasTextures, degraded);
+            const saved = await api('save_thumb', item.id, renderRes.dataUrl, hasTextures, degraded, preview.thumb_context);
             if (myEpoch === this.epoch && saved?.url) {
               item.thumb_url = saved.url;
               item.thumb_ready = Boolean(saved.ready);

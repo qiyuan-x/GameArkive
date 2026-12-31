@@ -20,6 +20,7 @@ let callbacks = {
 let mediaObserver = null;
 let mediaLoadEpoch = 0;
 let sectionEpoch = 0;
+let searchEpoch = 0;
 let searchTimer = null;
 let searchBlocks = null;
 const MEDIA_PAGE_SIZE = 120;
@@ -127,6 +128,7 @@ export function initBrowser(cbs) {
   $('global-search').addEventListener('input', () => {
     const val = $('global-search').value.trim();
     clearTimeout(searchTimer);
+    const epoch = ++searchEpoch;
     if (!val) {
       searchBlocks = null;
       if (state.sectionId === 'overview') loadCurrentSection();
@@ -134,7 +136,6 @@ export function initBrowser(cbs) {
       return;
     }
     callbacks.onShowSearchResults?.();
-    const epoch = ++sectionEpoch;
     searchTimer = setTimeout(() => runGlobalSearch(val, epoch), 140);
   });
 }
@@ -148,18 +149,19 @@ async function runGlobalSearch(rawQuery, epoch) {
   }
   try {
     const blocks = await api('search_indexed', q, 80);
-    if (epoch !== sectionEpoch) return;
+    if (epoch !== searchEpoch) return;
     if ($('global-search').value.trim() !== q) return;
     searchBlocks = blocks || [];
     drawBrowser();
   } catch (err) {
-    if (epoch === sectionEpoch) notice(errorText(err), { error: true });
+    if (epoch === searchEpoch) notice(errorText(err), { error: true });
   }
 }
 
 export function resetLibraryBrowser() {
   clearTimeout(searchTimer);
   sectionEpoch++;
+  searchEpoch++;
   searchBlocks = null;
   resetMediaThumbLoader();
   mediaUrlCache.clear();
@@ -225,6 +227,7 @@ function drawFilterPills(sec) {
 
 export async function loadCurrentSection() {
   clearTimeout(searchTimer);
+  searchEpoch++;
   const epoch = ++sectionEpoch;
   if (!$('global-search').value.trim()) searchBlocks = null;
   resetMediaThumbLoader();
@@ -290,6 +293,7 @@ function buildEntityCard(item, sectionIdOverride = '') {
   card.style.setProperty('--hue', String(stableHue(item.english_name || item.code || item.name)));
   card.addEventListener('click', () => callbacks.onOpenEntity?.(item.id, item.library_id || '', sectionIdOverride || item.section || ''));
   card.addEventListener('keydown', ev => {
+    if (ev.target !== card || ev.defaultPrevented || ev.isComposing || ev.repeat) return;
     if (ev.key === 'Enter' || ev.key === ' ') {
       ev.preventDefault();
       callbacks.onOpenEntity?.(item.id, item.library_id || '', sectionIdOverride || item.section || '');

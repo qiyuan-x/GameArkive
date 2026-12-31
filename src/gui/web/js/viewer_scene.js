@@ -31,17 +31,15 @@ export function countTriangles(geometry) {
   return pos ? Math.floor(pos.count / 3) : 0;
 }
 
-export function releaseObject(object) {
+export function releaseObject(object, materials = new Set(), textures = new Set(), retained = null) {
   const geometries = new Set();
   const skeletons = new Set();
-  const materials = new Set();
-  const textures = new Set();
   object?.traverse(node => {
     if (node.geometry) geometries.add(node.geometry);
     if (node.skeleton) skeletons.add(node.skeleton);
     if (node.material) {
       for (const mat of Array.isArray(node.material) ? node.material : [node.material]) {
-        materials.add(mat);
+        if (mat && !retained?.has(mat)) materials.add(mat);
       }
     }
   });
@@ -275,10 +273,15 @@ export async function waitModelTexturesReady(model, managerDonePromise, timeoutM
   }
 
   if (pending.length > 0) {
-    await Promise.race([
-      Promise.all(pending),
-      new Promise(resolve => setTimeout(resolve, timeoutMs)),
-    ]);
+    let timer;
+    try {
+      await Promise.race([
+        Promise.all(pending),
+        new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   for (const tex of textures) {

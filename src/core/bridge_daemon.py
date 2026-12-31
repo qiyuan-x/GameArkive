@@ -113,7 +113,8 @@ class BridgeDaemon:
         self._errors = deque(maxlen=8)
         self._log_thread = None
         self._closing = False
-        atexit.register(self.close)
+        self._shutdown = False
+        atexit.register(self.shutdown)
 
     @staticmethod
     def _drain_log(stream, errors):
@@ -146,8 +147,11 @@ class BridgeDaemon:
                 self._close_locked()
                 raise _BridgeCommandError(f"读取器超过 {seconds} 秒未完成，已停止。请重试。")
 
-    def _spawn(self, game_root: str, map_bin: str | None, game_type: str) -> None:
-        env = self._client.reader_environment()
+    def _check_open(self):
+        if self._shutdown or self._client._closed:
+            raise RuntimeError("读取器已关闭。")
+
+    def _start_process(self, game_root, map_bin, game_type, env):
         proc = subprocess.Popen(
             [str(self._client.exe), "serve", str(game_root), str(map_bin) if map_bin else "-", game_type or "Normal"],
             cwd=self._client.data / "temp",
@@ -162,6 +166,13 @@ class BridgeDaemon:
         )
         _BRIDGE_JOB.assign(proc)
         self._proc = proc
+        return proc
+
+    def _spawn(self, game_root: str, map_bin: str | None, game_type: str) -> None:
+        env = self._client.reader_environment()
+        with self._cond:
+            self._check_open()
+            proc = self._start_process(game_root, map_bin, game_type, env)
         self._errors = deque(maxlen=8)
         self._log_thread = threading.Thread(
             target=self._drain_log, args=(proc.stderr, self._errors), name="bridge-log", daemon=True,
@@ -193,7 +204,9 @@ class BridgeDaemon:
                 self._fg_waiting += 1
             try:
                 while self._closing or self._busy or (background and self._fg_waiting > 0):
+                    self._check_open()
                     self._cond.wait()
+                self._check_open()
                 self._busy = True
             finally:
                 if not background:
@@ -209,6 +222,7 @@ class BridgeDaemon:
             )
             if need_restart:
                 self._close_locked()
+                self._check_open()
                 self._spawn(str(game_root), map_str, gt)
             elif self._map_bin != map_str:
                 self._send_locked({"cmd": "reload_map", "map": map_str or "-"})
@@ -221,11 +235,14 @@ class BridgeDaemon:
                 raise
             except (OSError, RuntimeError, ValueError):
                 self._close_locked()
+                self._check_open()
                 self._spawn(str(game_root), map_str, gt)
                 return self._send_locked(body, on_progress=on_progress)
         finally:
             with self._cond:
                 self._busy = False
+                if self._shutdown:
+                    self._close_locked()
                 self._cond.notify_all()
 
     def _send_locked(self, payload: dict, on_progress=None) -> dict:
@@ -284,7 +301,24 @@ class BridgeDaemon:
                     except OSError:
                         pass
 
+    def shutdown(self) -> None:
+        with self._cond:
+            self._shutdown = True
+            self._cond.notify_all()
+            proc = self._proc
+            if self._busy and proc:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            if self._cond.wait_for(lambda: not self._busy, timeout=3):
+                self._close_locked()
+        atexit.unregister(self.shutdown)
+
     def close(self) -> None:
+        self.shutdown()
+
+    def reset(self) -> None:
         with self._cond:
             self._closing = True
             try:

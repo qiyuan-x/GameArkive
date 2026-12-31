@@ -423,6 +423,7 @@ export class ViewerMotion {
   setPlaying(flag) {
     if (!this.mixer) return;
     this.playing = Boolean(flag);
+    this.requestRender();
     this.previous = null;
     this.report();
   }

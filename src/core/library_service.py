@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import tempfile
-from contextlib import contextmanager
+from collections import OrderedDict
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import Lock, RLock
+from weakref import WeakValueDictionary
 
 from games import get_adapter, resolve_adapter_for_directory
 from games.mapping_store import clear_mapping_cache, set_user_mappings_root
 from . import __version__
 from .bridge_client import BridgeClient, SCAN_SCHEMA
 from .config_store import ConfigStore
+from .cache_inventory import CacheInventory
 from .contracts import AssetEntity, LibrarySnapshot, read_json, safe_name, scoped, stable_id, stamp, write_json
 from .export_files import ExportFiles
 from .index_store import INDEX_SCHEMA, IndexStore
@@ -20,7 +23,7 @@ from .search_service import SearchService
 from .thumb_store import THUMB_SCHEMA_VERSION, ThumbStore
 
 
-class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore):
+class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheInventory):
     """通用多游戏资源库服务（按游戏隔离缓存、分组结果持久化秒切、移除自动清盘）。"""
 
     def __init__(self, home: Path | str, reader_dir: Path | str | None = None, sample_dir: Path | str | None = None):
@@ -32,6 +35,9 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore):
 
         self._lock = RLock()
         self._scan_lock = Lock()
+        self._io_locks = WeakValueDictionary()
+        self._generation = 0
+        self._projections = OrderedDict()
         # 文件操作与换库互斥；预览、导出期间仍可查询配置和进度。
         self._asset_lock = RLock()
         self._catalog: dict | None = None
@@ -56,9 +62,6 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore):
         finally:
             self._scan_lock.release()
 
-    def cache_usage(self) -> dict:
-        return {"bytes": self.bridge.cache_bytes()}
-
     def library_icon_path(self, library_id: str) -> Path | None:
         with self._lock:
             lib = next((x for x in self._configured["libraries"] if x.get("id") == library_id), None)
@@ -72,24 +75,28 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore):
             return None
 
     def switch_library(self, library_id: str) -> dict:
-        with self._library_change(), self._asset_lock, self._lock:
+        with self._library_change():
             target = next((x for x in self._configured["libraries"] if x["id"] == library_id), None)
             if target is None:
                 raise ValueError("未找到目标游戏库。")
             loaded = self._load_snapshot(target)
-            self.bridge.stop_library_jobs()
-            self._commit_selection(self._configured["libraries"], target, loaded)
+            with self._asset_lock:
+                self.bridge.stop_library_jobs()
+                with self._lock:
+                    self._commit_selection(self._configured["libraries"], target, loaded)
             return self.configuration()
 
     def remove_library(self, library_id: str) -> dict:
-        with self._library_change(), self._asset_lock, self._lock:
+        with self._library_change():
             libs = [x for x in self._configured["libraries"] if x["id"] != library_id]
             if len(libs) == len(self._configured["libraries"]):
                 raise ValueError("未找到目标游戏库。")
             target = next((x for x in libs if x["id"] == self._configured["active_library"]), libs[0] if libs else None)
             loaded = self._load_snapshot(target)
-            self._commit_selection(libs, target, loaded)
-            self.bridge.remove_library_storage(library_id)
+            with self._asset_lock, self._library_io(library_id):
+                with self._lock:
+                    self._commit_selection(libs, target, loaded)
+                self.bridge.remove_library_storage(library_id)
             return self.configuration()
 
     def detect_directory(self, folder: str) -> dict:
@@ -105,19 +112,24 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore):
         }
 
     def clear_cache(self, all_libraries: bool = False) -> dict:
-        with self._library_change(), self._asset_lock, self._lock:
+        with self._library_change(), self._asset_lock, ExitStack() as stack:
             active = self._active_lib()
+            for lib in self._configured["libraries"]:
+                if all_libraries or lib is active:
+                    stack.enter_context(self._library_io(lib["id"]))
             if all_libraries:
+                with self._lock:
+                    self._commit_selection([], None, self._load_snapshot(None))
                 self.bridge.clear_cache()
-                # 清除全部库的目录记录与内存快照；偏好设置和用户映射不属于游戏库数据。
-                self._commit_selection([], None, self._load_snapshot(None))
             elif active:
                 self.bridge.clear_cache(active["id"])
-                self._thumb_meta = {}
+                with self._lock:
+                    self._thumb_meta = {}
+                    self._invalidate_projections()
             return self.configuration()
 
     def sync_directory(self, folder: str | None = None, scopes: list[str] | None = None, adapter_id: str | None = None) -> dict:
-        with self._library_change():
+        with self._library_change(), self.bridge.scan_session():
             active = self._active_lib()
             raw = folder if folder is not None else (active["path"] if active else "")
             if not raw:
@@ -153,6 +165,7 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore):
                 report = self.bridge.scan_with_adapter(
                     adapter, game_path, scan_scopes, library_id=library_id, staging=staging,
                 )
+                self.bridge.check_cancelled()
                 target["catalog"] = report["id"]
                 target["version"] = report.get("version") or target["version"]
                 target["scopes"] = report.get("scopes", scan_scopes)
@@ -161,12 +174,15 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore):
                     loaded = self._load_snapshot(target, staging if staging.is_dir() else None)
                     if loaded[0] is None or loaded[0]["id"] != report["id"]:
                         raise ValueError("新索引与扫描结果不一致，未切换游戏库。")
-                    with self._asset_lock, self._lock:
+                    with self._asset_lock, self._library_io(library_id):
                         self.bridge.check_cancelled()
                         if not staging.is_dir() and active and active["id"] != library_id:
                             self.bridge.stop_library_jobs()
                         with self.bridge.publish_catalog(library_id, staging):
-                            self._commit_selection(libraries, target, loaded)
+                            with self._lock:
+                                self._commit_selection(libraries, target, loaded)
+                        if not report.get("cached"):
+                            self.bridge.forget_folder(self.bridge.library_dir(library_id))
                         counts = {s.id: len(self._sections.get(s.id, ())) for s in self._adapter.sections()}
                 finally:
                     self.bridge.progress = {}
@@ -179,8 +195,10 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore):
         self._install_snapshot(loaded)
 
     def refresh(self) -> list[dict]:
-        with self._asset_lock, self._lock:
-            self._install_snapshot(self._load_snapshot(self._active_lib()))
+        with self._library_change():
+            loaded = self._load_snapshot(self._active_lib())
+            with self._asset_lock, self._lock:
+                self._install_snapshot(loaded)
             return self.section_items(self._adapter.default_section_id())
 
     def entity_detail(self, entity_id: str) -> dict:
@@ -321,24 +339,32 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore):
             return fbx_path, action["label"]
 
     def _resolve_media(self, media_id: str, library_id: str | None = None) -> tuple[dict, dict]:
-        if (self._catalog and (not library_id or self._catalog.get("library_id") == library_id)
-                and media_id in self._media_by_id):
-            return self._catalog, self._media_by_id[media_id]
-        for lib in self._configured["libraries"]:
-            if library_id and lib.get("id") != library_id:
+        generation, libs = self._search_libraries()
+        for lib in libs:
+            if library_id and lib["id"] != library_id:
                 continue
-            if not lib.get("catalog"):
-                continue
-            native, _, snap = self._load_snapshot(lib)
-            if native and media_id in snap.media_by_id:
-                return native, snap.media_by_id[media_id]
+            view = self._projection(lib, generation)
+            if view and media_id in view.media_by_id:
+                with self._lock:
+                    if self._generation == generation:
+                        return view.catalog, view.media_by_id[media_id]
+                break
         raise ValueError("未找到该 2D 图片。")
 
+    @contextmanager
+    def _media_file(self, media_id, library_id):
+        with self._lock:
+            generation = self._generation
+        catalog, item = self._resolve_media(media_id, library_id)
+        with self._library_io(catalog["library_id"]):
+            with self._lock:
+                if generation != self._generation:
+                    raise ValueError("游戏库已变更，请刷新。")
+            yield self.bridge.preview_image(catalog, item), item
+
     def preview_media(self, media_id: str, library_id: str | None = None) -> tuple[Path, dict]:
-        with self._asset_lock:
-            catalog, item = self._resolve_media(media_id, library_id)
-            png_path = self.bridge.preview_image(catalog, item)
-            return png_path, item
+        with self._media_file(media_id, library_id) as result:
+            return result
 
     def _export_files(self, target_dir: str | Path) -> ExportFiles:
         return ExportFiles(target_dir, self.bridge.data, self._configured["libraries"])
@@ -417,9 +443,8 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore):
             return dest.textures(entity.name, source.parent, textures, filename is not None)
 
     def export_media(self, media_id: str, target_dir: str | Path, library_id: str | None = None) -> dict:
-        with self._asset_lock:
+        with self._media_file(media_id, library_id) as (png_path, item):
             dest = self._export_files(target_dir)
-            png_path, item = self.preview_media(media_id, library_id=library_id)
             folder = dest.folder(item["group"] or "2D")
             target = dest.unique(folder, safe_name(item["name"]), ".png")
             dest.copy([(png_path, target)])

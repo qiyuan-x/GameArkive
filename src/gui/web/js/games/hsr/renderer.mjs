@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { loadAtlas, surfaceOptions } from '../../preview_materials.mjs';
+import { loadAtlas, surfaceOptions, queueAtlas, commitAtlases } from '../../preview_materials.mjs';
 import { classifyPart } from './rig.mjs';
 import { stylized } from './surfaces.mjs';
 
@@ -111,49 +111,27 @@ export async function loadMaps(materials, textures, cache, current = () => true,
     for (const channel of mat?.dataMaps || []) {
       const { file, key, color, ramp } = channel;
       const url = urls.get(file);
-      if (!url || mat[key]) continue;
+      if (!url) continue;
       const flipY = ramp || (mat.map?.flipY ?? true);
       const id = [color, ramp, key === 'hCap', flipY, url].join(':');
-      if (!cache.has(id)) {
-        const task = loadAtlas(loader, url, flipY).then(async tex => {
-          tex.colorSpace = color ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-          tex.flipY = flipY;
-          if (ramp) {
-            tex.generateMipmaps = false;
-            tex.minFilter = THREE.LinearFilter;
-          } else if (key !== 'hCap') {
-            tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-          }
-          try {
-            if (current()) await upload?.(tex);
-            if (current()) return tex;
-          } catch (err) {
-            tex.dispose();
-            throw err;
-          }
-          tex.dispose();
-          if (cache.get(id) === task) cache.delete(id);
-        }).catch(() => {
-          if (cache.get(id) === task) cache.delete(id);
-        });
-        cache.set(id, task);
-      }
-      // 同一材质重入时，较慢的一批不能盖掉后到的新 URL。
-      channel.pending = cache.get(id);
-      pending.push({ mat, channel, task: channel.pending });
+      queueAtlas(pending, cache, channel, id, async () => {
+        const tex = await loadAtlas(loader, url, flipY);
+        tex.colorSpace = color ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+        tex.flipY = flipY;
+        if (ramp) {
+          tex.generateMipmaps = false;
+          tex.minFilter = THREE.LinearFilter;
+        } else if (key !== 'hCap') {
+          tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+        }
+        try { if (current()) await upload?.(tex); }
+        catch (err) { tex.dispose(); throw err; }
+        return tex;
+      }, tex => {
+        mat[key] = mat.hsr[key].value = tex;
+        mat.hsr[key + 'Ready'].value = true;
+      });
     }
   }
-  const loaded = await Promise.all(pending.map(p => p.task));
-  if (!current()) {
-    for (const texture of new Set(loaded)) texture?.dispose();
-    return;
-  }
-  pending.forEach(({ mat, channel, task }, i) => {
-    if (channel.pending !== task) return;
-    channel.pending = null;
-    const { key } = channel;
-    if (!loaded[i] || mat[key]) return;
-    mat[key] = mat.hsr[key].value = loaded[i];
-    mat.hsr[key + 'Ready'].value = true;
-  });
+  await commitAtlases(pending, cache, current);
 }

@@ -26,6 +26,7 @@ class ConfigStore:
         }
 
     def _load_config(self) -> dict:
+        self._settings_error = ""
         default = {
             "theme": "dark",
             "sidebar_collapsed": False,
@@ -37,14 +38,18 @@ class ConfigStore:
             if not self.settings_file.is_file():
                 return default
             data = read_json(self.settings_file)
+            if not isinstance(data, dict):
+                raise ValueError("配置根节点必须为对象")
+            if not isinstance(data.get("libraries", []), list):
+                raise ValueError("游戏库列表格式错误")
             theme = data.get("theme", "dark")
             if theme not in ("light", "dark"):
                 theme = "dark"
 
             libraries = []
             for raw_lib in data.get("libraries") or []:
-                if not isinstance(raw_lib, dict):
-                    continue
+                if not isinstance(raw_lib, dict) or not isinstance(raw_lib.get("adapter", ""), str):
+                    raise ValueError("游戏库配置格式错误")
                 lib_path = str(raw_lib.get("path") or "").strip()
                 if not lib_path:
                     continue
@@ -75,7 +80,8 @@ class ConfigStore:
                 "active_library": active_id,
                 "libraries": libraries,
             }
-        except (ValueError, OSError):
+        except (ValueError, OSError, TypeError) as exc:
+            self._settings_error = f"settings.json 读取失败，请修复后重启：{exc}"
             return default
 
     def _active_lib(self) -> dict | None:
@@ -89,6 +95,8 @@ class ConfigStore:
         return libs[0]
 
     def _save_config(self, config: dict | None = None) -> None:
+        if self._settings_error:
+            raise ValueError(self._settings_error)
         self.settings_file.parent.mkdir(parents=True, exist_ok=True)
         temp = self.settings_file.with_suffix(".pending")
         try:
@@ -105,6 +113,7 @@ class ConfigStore:
             counts = {s["id"]: len(self._sections.get(s["id"], ())) for s in sections}
             version = ((self._catalog.get("version", "") if self._catalog else "") or active.get("version", "")) if has_active else ""
             return {
+                "settings_error": self._settings_error,
                 "app_version": __version__,
                 "needs_rescan": bool(self._catalog and self._catalog.get("scan_schema") != SCAN_SCHEMA),
                 "path": active["path"] if has_active else "",
@@ -137,29 +146,27 @@ class ConfigStore:
                 "thumb_schema_version": THUMB_SCHEMA_VERSION,
             }
 
-    def set_sidebar_collapsed(self, collapsed: bool) -> dict:
+    def _save_preference(self, key, value):
         with self._lock:
-            self._configured["sidebar_collapsed"] = bool(collapsed)
-            self._save_config()
-        return {"sidebar_collapsed": self._configured["sidebar_collapsed"]}
+            config = {**self._configured, key: value}
+            self._save_config(config)
+            self._configured = config
+
+    def set_sidebar_collapsed(self, collapsed: bool) -> dict:
+        self._save_preference("sidebar_collapsed", bool(collapsed))
+        return {"sidebar_collapsed": bool(collapsed)}
 
     def set_theme(self, theme: str) -> dict:
         if theme not in ("light", "dark"):
             raise ValueError("不支持的主题。")
-        with self._lock:
-            self._configured["theme"] = theme
-            self._save_config()
+        self._save_preference("theme", theme)
         return {"theme": theme}
 
     def set_default_export_dir(self, folder: str) -> str:
         raw = str(folder or "").strip()
         if not raw:
-            with self._lock:
-                self._configured["default_export_dir"] = ""
-                self._save_config()
+            self._save_preference("default_export_dir", "")
             return ""
         target = self._validate_export_dir(raw)
-        with self._lock:
-            self._configured["default_export_dir"] = str(target)
-            self._save_config()
+        self._save_preference("default_export_dir", str(target))
         return str(target)

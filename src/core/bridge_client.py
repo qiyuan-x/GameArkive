@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import sys
 import threading
 from collections import deque
@@ -14,7 +15,7 @@ from weakref import WeakValueDictionary
 # 保留旧模块的工具函数、缓存版本和扫描常量导入路径。
 from .bridge_daemon import BridgeDaemon, _BRIDGE_JOB
 from .contracts import IMAGE_EXT, read_json, scoped, stable_id, stamp, write_json
-from .fs_utils import is_reparse
+from .fs_utils import _linked, is_reparse
 from .preview_cache import PREVIEW_CACHE_SCHEMA, TEXTURE_LABELS, PreviewCache
 from .scan_runner import MESH_SCHEMA, PHASE_RE, PROGRESS_RE, SCAN_SCHEMA, ScanRunner, _recent_rate
 from .texture_queue import TextureQueue
@@ -22,14 +23,23 @@ from .texture_queue import TextureQueue
 
 def _dir_bytes(path: Path) -> int:
     total = 0
-    if not path.exists():
-        return 0
-    for item in path.rglob("*"):
-        if item.is_file():
-            try:
-                total += item.stat().st_size
-            except OSError:
-                pass
+    try:
+        if is_reparse(path):
+            return 0
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if _linked(info):
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        total += _dir_bytes(Path(entry.path))
+                    elif stat.S_ISREG(info.st_mode):
+                        total += info.st_size
+                except OSError:
+                    continue
+    except OSError:
+        pass
     return total
 
 
@@ -50,6 +60,11 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
         self._proc_lock = threading.Lock()
         self._active_scan = None
         self._cancelled = False
+        self._closed = False
+        self._scan_id = 0
+        self._scan_owner = None
+        self._committing = False
+        self.forget_folder = lambda path: None
         self.daemon = BridgeDaemon(self)
         self._inflight_lock = threading.Lock()
         self._folder_locks = WeakValueDictionary()
@@ -91,15 +106,17 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
         return self.library_catalog_dir(lib_id) / "Maps" / "catalog.bin"
 
     def close(self) -> None:
+        with self._proc_lock:
+            self._closed = True
         self.cancel()
         with self._tex_cond:
             self._tex_stop = True
             self._tex_queue.clear()
             self._tex_queued_keys.clear()
             self._tex_cond.notify_all()
+        self.daemon.shutdown()
         if self._tex_worker:
-            self._tex_worker.join()
-        self.daemon.close()
+            self._tex_worker.join(timeout=3)
 
     def reader_ready(self) -> bool:
         return self.exe.is_file()
@@ -135,6 +152,9 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
     def cache_bytes(self) -> int:
         return sum(_dir_bytes(folder) for folder in self._cache_folders())
 
+    def webview_bytes(self):
+        return _dir_bytes(self.data / "webview")
+
     def _cache_folders(self) -> tuple[Path, Path]:
         return self._storage_path("data/libraries"), self._storage_path("data/thumbs_sample")
 
@@ -142,6 +162,7 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
         """移除游戏库时彻底删除其独立存储目录（索引、CABMap、分组快照、模型预览缓存与封面）。"""
         self.stop_library_jobs(library_id)
         lib_dir = self.library_dir(library_id)
+        self.forget_folder(lib_dir)
         if lib_dir.exists():
             shutil.rmtree(lib_dir)
 
@@ -151,5 +172,6 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
             self.library_preview_dir(library_id), self.library_thumbs_dir(library_id)
         )
         for folder in folders:
+            self.forget_folder(folder)
             if folder.exists():
                 shutil.rmtree(folder)

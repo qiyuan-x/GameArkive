@@ -2,18 +2,40 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
+from threading import RLock
+from uuid import uuid4
 
 from games import get_adapter
 from games.mapping_store import clear_mapping_cache
 from .bridge_client import SCAN_SCHEMA
 from .contracts import AssetEntity, LibrarySnapshot, read_json, stable_id, stamp, write_json
+from .fs_utils import is_reparse
 
 
 INDEX_SCHEMA = 11
 
 
 class IndexStore:
+    def _library_io(self, library_id):
+        # 只在取锁引用时持有全局锁。发布、删除、冷读和同库写入使用同一把可重入锁。
+        with self._lock:
+            return self._io_locks.setdefault(library_id, RLock())
+
+    def _index_key(self, lib):
+        path = self.bridge.library_catalog_dir(lib["id"]) / "catalog.json"
+        try:
+            source = tuple(stamp(path))
+        except FileNotFoundError:
+            source = None
+        return self._snapshot_key(lib, source, get_adapter(lib.get("adapter", "")).effective_salt())
+
+    @staticmethod
+    def _snapshot_key(lib, source, salt):
+        return (lib["id"], lib.get("path"), lib.get("catalog"), source, INDEX_SCHEMA, lib.get("adapter"), salt)
+
     def _sample_entity(self, root: Path) -> AssetEntity | None:
         if not root.is_dir():
             return None
@@ -66,12 +88,12 @@ class IndexStore:
             idle_action_id=idle_id,
         )
 
-    def _locate_catalog_paths(self, library_id: str) -> tuple[Path | None, Path | None]:
+    def _locate_catalog_paths(self, library_id: str, read_only=False) -> tuple[Path | None, Path | None]:
         if not library_id:
             return None, None
         lib_cat_dir = self.bridge.library_catalog_dir(library_id)
         backup = lib_cat_dir.with_name("catalog.previous")
-        if not lib_cat_dir.exists() and backup.is_dir():
+        if not read_only and not lib_cat_dir.exists() and backup.is_dir() and not is_reparse(backup):
             backup.rename(lib_cat_dir)
         cat_file = lib_cat_dir / "catalog.json"
         if cat_file.is_file():
@@ -90,6 +112,7 @@ class IndexStore:
             "library_id": library_id or str(raw_catalog.get("library_id") or ""),
             "root": raw_catalog["root"],
             "scan_schema": raw_catalog.get("scan_schema", 0),
+            "previous_revisions": raw_catalog.get("previous_revisions", []),
             "revision": raw_catalog.get("revision", ""),
             "adapter": raw_catalog.get("adapter", ""),
             "profile": raw_catalog.get("profile", ""),
@@ -119,7 +142,12 @@ class IndexStore:
             return None
         try:
             cat_stamp = stamp(catalog_file)
-            payload = read_json(index_file)
+            # 本项目写出的版本号在首字段，旧版不需要先反序列化整份索引。
+            with index_file.open("rb") as stream:
+                header = re.match(rb'\{"schema_version":(\d+),', stream.peek(64)[:64])
+                if header and int(header[1]) != INDEX_SCHEMA:
+                    return None
+                payload = json.load(stream)
             if int(payload.get("schema_version", 0)) != INDEX_SCHEMA:
                 return None
             if payload.get("source_stamp") != cat_stamp:
@@ -137,6 +165,8 @@ class IndexStore:
             if active and active.get("id"):
                 native_meta["library_id"] = active["id"]
             snap = LibrarySnapshot.from_index_dict(payload.get("snapshot") or {}, native=native_meta)
+            if active:
+                snap.index_key = self._snapshot_key(active, tuple(cat_stamp), payload["adapter_salt"])
             return native_meta, adapter, snap
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
@@ -153,7 +183,7 @@ class IndexStore:
         if index_file is None or catalog_file is None or not catalog_file.is_file():
             return
         index_file.parent.mkdir(parents=True, exist_ok=True)
-        temp = index_file.with_suffix(".pending")
+        temp = index_file.with_suffix(f".{uuid4().hex}.pending")
         try:
             write_json(temp, {
                 "schema_version": INDEX_SCHEMA,
@@ -167,18 +197,23 @@ class IndexStore:
         finally:
             temp.unlink(missing_ok=True)
 
-    def _load_snapshot(self, active: dict | None, staged: Path | None = None):
+    def _load_snapshot(self, active: dict | None, staged: Path | None = None, *, read_only=False):
         """只准备候选快照，不修改正在使用的游戏库。"""
         if not active:
             return None, get_adapter(""), LibrarySnapshot()
+        with self._library_io(active["id"]):
+            return self._read_snapshot(active, staged, read_only)
+
+    def _read_snapshot(self, active, staged, read_only):
         lib_id = active["id"]
         if staged:
             catalog_file, index_file = staged / "catalog.json", staged / "library_index.json"
         else:
-            catalog_file, index_file = self._locate_catalog_paths(lib_id)
+            catalog_file, index_file = self._locate_catalog_paths(lib_id, read_only)
             persisted = self._try_load_persisted_index(index_file, catalog_file, active)
             if persisted is not None:
                 return persisted
+        source = tuple(stamp(catalog_file)) if catalog_file else None
         raw = read_json(catalog_file) if staged else self.bridge.load_catalog(lib_id)
         if not raw or not self._catalog_matches(active, raw):
             return None, get_adapter(active["adapter"]), LibrarySnapshot()
@@ -188,12 +223,13 @@ class IndexStore:
         salt = adapter.effective_salt()
         clear_mapping_cache()
         snap = adapter.build_library(raw)
-        if salt != adapter.effective_salt():
-            raise RuntimeError("分组期间映射表已变化，请重新加载游戏库。")
+        if salt != adapter.effective_salt() or (source and tuple(stamp(catalog_file)) != source):
+            raise RuntimeError("分组期间清单或映射表已变化，请重新加载游戏库。")
+        snap.index_key = self._snapshot_key(active, source, salt)
         for entity in snap.entities.values():
             entity.native = native
         try:
-            if native["scan_schema"] == SCAN_SCHEMA:
+            if not read_only and native["scan_schema"] == SCAN_SCHEMA:
                 self._save_persisted_index(index_file, catalog_file, native, adapter, snap, salt)
         except OSError:
             # 已有库在只读时仍可浏览，新扫描必须完整落盘后才能提交。
@@ -203,6 +239,9 @@ class IndexStore:
 
     def _install_snapshot(self, loaded) -> None:
         self._catalog, self._adapter, snap = loaded
+        self._invalidate_projections()
+        self._active_key = snap.index_key
+        self._last_preview = None
         self._thumb_meta = self._load_thumb_meta()
         self._entities = snap.entities
         self._sections = snap.sections

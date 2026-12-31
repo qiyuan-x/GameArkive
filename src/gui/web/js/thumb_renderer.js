@@ -1,3 +1,4 @@
+import { collectAtlases } from './preview_materials.mjs';
 import * as THREE from 'three';
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import { defaultRig, applyRigVisibility, syncStowedMeshes } from './rig_binding.mjs';
@@ -56,15 +57,16 @@ export class ThumbRenderer {
 
     const profile = rendererFor(adapterId);
     const loader = new FBXLoader(manager);
-    const model = await loader.loadAsync(fbxUrl);
-    if (!managerPending) resolveManager();
-    await waitModelTexturesReady(model, managerDone);
-
     let hasMappedTexture = false;
     let mixer = null;
     let surfacePass;
+    const atlases = new Map();
 
+    const model = await loader.loadAsync(fbxUrl);
     try {
+      if (!current()) return null;
+      if (!managerPending) resolveManager();
+      await waitModelTexturesReady(model, managerDone);
       if (!current()) return null;
       const { collected, hasHighDetailBody } = collectMeshes(model, profile, materials);
       const meshItems = [];
@@ -116,7 +118,7 @@ export class ThumbRenderer {
         attachCloneOverlay(src, mat, '__eye_shadow', 2).visible = src.visible;
       }
       if (shaderMode === 'toon') {
-        await loadSurfaceMaps(profile, meshItems, node => node.material, textures, new Map(), current,
+        await loadSurfaceMaps(profile, meshItems, node => node.material, textures, atlases, current,
           textureUploader(this.renderer, current));
         if (!current()) return null;
         if (outline) {
@@ -143,12 +145,17 @@ export class ThumbRenderer {
       surfacePass?.dispose();
       mixer?.stopAllAction();
       if (model.parent) this.scene.remove(model.parent);
-      releaseObject(model);
+      const owned = new Set();
+      collectAtlases(atlases, owned);
+      releaseObject(model, new Set(), owned);
+      this.renderer.renderLists?.dispose();
     }
   }
 
   dispose() {
     this.serial++;
+    this.renderer.renderLists?.dispose();
     this.renderer.dispose();
+    this.renderer.forceContextLoss?.();
   }
 }

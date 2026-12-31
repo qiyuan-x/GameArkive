@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { isHelperMesh, loadAtlas, surfaceOptions } from '../../preview_materials.mjs';
+import { isHelperMesh, loadAtlas, surfaceOptions, queueAtlas, commitAtlases } from '../../preview_materials.mjs';
 import { stylized } from './surfaces.mjs';
 
 export { outlineMaterial } from './surfaces.mjs';
@@ -68,55 +68,39 @@ export async function loadMaps(materials, textures, cache, current = () => true,
   const loader = new THREE.TextureLoader();
   for (const group of materials) {
     for (const mat of Array.isArray(group) ? group : [group]) {
-      for (const [name, key, , capIndex] of mat?.dataMaps || []) {
+      for (const slot of mat?.dataMaps || []) {
+        const [name, key, , capIndex] = slot;
         const url = urls.get(name);
-        if (!url || mat[key]) continue;
+        if (!url) continue;
         const isColor = capIndex !== undefined;
         const flipY = isColor || mat.map.flipY;
         const cacheKey = isColor ? 'srgb:' + url : (flipY ? 'flip:' : '') + url;
-        if (!cache.has(cacheKey)) {
-          cache.set(cacheKey, loadAtlas(loader, url, flipY).then(async tex => {
-            tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-            if (!isColor) {
-              tex.wrapS = mat.map.wrapS;
-              tex.wrapT = mat.map.wrapT;
-              tex.flipY = mat.map.flipY;
-            }
-            if (upload && current()) {
-              try { await upload(tex); }
-              catch (err) { tex.dispose(); throw err; }
-            }
-            if (current()) return tex;
-            tex.dispose();
-          }).catch(() => {
-            if (current()) cache.delete(cacheKey);
-          }));
-        }
-        pending.push({ mat, key, capIndex, texture: cache.get(cacheKey) });
+        queueAtlas(pending, cache, slot, cacheKey, async () => {
+          const tex = await loadAtlas(loader, url, flipY);
+          tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+          if (!isColor) {
+            tex.wrapS = mat.map.wrapS;
+            tex.wrapT = mat.map.wrapT;
+            tex.flipY = mat.map.flipY;
+          }
+          try { if (current()) await upload?.(tex); }
+          catch (err) { tex.dispose(); throw err; }
+          return tex;
+        }, tex => {
+          mat[key] = tex;
+          const u = mat.zoneUniforms;
+          if (capIndex !== undefined) {
+            u.zCaps.value[capIndex] = tex;
+            u.zCapSettings.value[capIndex].w = 1;
+          } else {
+            u[key].value = tex;
+            u.zReady.value[readyChannel[key]] = 1;
+          }
+        });
       }
     }
   }
-
-  // 同批贴图按材质声明的顺序生效。避免分区图未到时全身套用第一组反光，或逐张重编译。
-  if (!pending.length) return;
-  const loaded = await Promise.all(pending.map(entry => entry.texture));
-  if (!current()) {
-    for (const texture of new Set(loaded)) texture?.dispose();
-    return;
-  }
-  for (const [i, { mat, key, capIndex }] of pending.entries()) {
-    const tex = loaded[i];
-    if (!tex || mat[key]) continue;
-    mat[key] = tex;
-    const u = mat.zoneUniforms;
-    if (capIndex !== undefined) {
-      u.zCaps.value[capIndex] = tex;
-      u.zCapSettings.value[capIndex].w = 1;
-    } else {
-      u[key].value = tex;
-      u.zReady.value[readyChannel[key]] = 1;
-    }
-  }
+  await commitAtlases(pending, cache, current);
 }
 
 // 绝区零眼部图集：顶点色 R=1、2 是上眼睑的正片叠底投影带，不是白色眼球表面。

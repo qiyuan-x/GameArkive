@@ -253,6 +253,7 @@ class LibrarySnapshot:
     entities: dict[str, AssetEntity] = field(default_factory=dict)
     sections: dict[str, list] = field(default_factory=dict)
     media_by_id: dict[str, dict] = field(default_factory=dict)
+    index_key: tuple | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         # 子图不作为独立图鉴卡片，但仍须支持按原资源 ID 预览及导出。

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import re
 import time
 from pathlib import Path
+from uuid import uuid4
 
-from .contracts import AssetEntity, read_json, write_json
+from .contracts import AssetEntity, read_json, stable_id, write_json
+from .fs_utils import is_reparse
 
 
 # v7: 原生标准渲染、全网格默认显示、Unity 表情 BlendShape 权重钳位修复
@@ -28,7 +31,7 @@ class ThumbStore:
     def _load_thumb_meta(self, library_id: str | None = None) -> dict[str, dict]:
         meta_file = self._thumb_meta_file(library_id)
         try:
-            if meta_file.is_file():
+            if meta_file.is_file() and not is_reparse(meta_file):
                 data = read_json(meta_file)
                 if isinstance(data, dict):
                     return data
@@ -37,12 +40,34 @@ class ThumbStore:
         return {}
 
     def _save_thumb_meta(self) -> None:
-        thumbs_dir = self._active_thumbs_dir()
-        thumbs_dir.mkdir(parents=True, exist_ok=True)
-        meta_file = thumbs_dir / "meta.json"
-        temp = meta_file.with_suffix(".pending")
-        write_json(temp, self._thumb_meta)
-        temp.replace(meta_file)
+        self._write_thumb_meta(self._active_thumbs_dir(), self._thumb_meta)
+
+    @staticmethod
+    def _write_thumb_meta(folder, meta):
+        folder.mkdir(parents=True, exist_ok=True)
+        temp = folder / f"meta.{uuid4().hex}.pending"
+        try:
+            write_json(temp, meta)
+            temp.replace(folder / "meta.json")
+        finally:
+            temp.unlink(missing_ok=True)
+
+    @staticmethod
+    def _thumb_path(folder, key, filename):
+        # 不解析 meta 提供的路径；只允许由实体键推导的单文件名。
+        if (not isinstance(key, str) or not key or re.search(r'[<>:"/\\|?*\x00-\x1f]', key)
+                or not isinstance(filename, str)
+                or filename not in (f"3d_{key}.webp", f"3d_{key}.png", f"2d_{key}.webp", f"2d_{key}.png")):
+            return None
+        candidate = folder / filename
+        try:
+            if is_reparse(folder) or is_reparse(candidate):
+                return None
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+        return candidate
 
     @staticmethod
     def _thumb_fingerprint(entity: AssetEntity, adapter) -> dict:
@@ -62,36 +87,46 @@ class ThumbStore:
     def _thumb_info_for_entity(
         self, entity: AssetEntity | None, library_id: str | None = None, thumb_meta: dict | None = None, adapter=None,
     ) -> dict:
-        if not entity or not entity.thumb_key:
-            return {"path": None, "ready": False, "stale": False, "has_textures": False, "updated_at": 0}
-        meta_map = self._thumb_meta if thumb_meta is None else thumb_meta
-        meta = meta_map.get(entity.thumb_key)
-        if isinstance(meta, dict):
-            filename = meta.get("file", "")
-            version = int(meta.get("version", 0))
-            candidate = self._active_thumbs_dir(library_id) / filename if filename else None
-            expected = self._thumb_fingerprint(entity, adapter or self._adapter)
-            if any(meta.get(key) != value for key, value in expected.items()):
-                return {"path": None, "ready": False, "stale": True, "has_textures": False, "updated_at": 0}
-            if version >= THUMB_SCHEMA_VERSION and candidate and candidate.is_file() and candidate.stat().st_size > 128:
-                degraded = bool(meta.get("degraded"))
-                has_tex = not degraded and bool(meta.get("has_textures", True))
-                return {
-                    "path": candidate,
-                    "ready": has_tex,
-                    "stale": not (has_tex or degraded),
-                    "degraded": degraded,
-                    "has_textures": has_tex,
-                    "updated_at": int(meta.get("updated_at", 0)),
-                }
+        key = entity.thumb_key if entity else ""
+        meta = (self._thumb_meta if thumb_meta is None else thumb_meta).get(key)
+        if not key or not isinstance(meta, dict):
+            return self._missing_thumb()
+        return self._thumb_record(self._active_thumbs_dir(library_id), key, meta,
+                                  self._thumb_fingerprint(entity, adapter or self._adapter))
 
-        return {"path": None, "ready": False, "stale": False, "has_textures": False, "updated_at": 0}
+    @staticmethod
+    def _missing_thumb(stale=False):
+        return {"path": None, "ready": False, "stale": stale, "has_textures": False, "updated_at": 0}
+
+    def _thumb_record(self, folder, key, meta, expected):
+        if not isinstance(meta, dict) or not expected:
+            return self._missing_thumb()
+        if any(meta.get(k) != v for k, v in expected.items()):
+            return self._missing_thumb(True)
+        candidate = self._thumb_path(folder, key, meta.get("file"))
+        try:
+            if (candidate and int(meta.get("version", 0)) >= THUMB_SCHEMA_VERSION
+                    and candidate.is_file() and candidate.stat().st_size > 128):
+                degraded = bool(meta.get("degraded"))
+                ready = not degraded and bool(meta.get("has_textures", True))
+                return {"path": candidate, "ready": ready, "stale": not (ready or degraded),
+                        "degraded": degraded, "has_textures": ready, "updated_at": int(meta.get("updated_at", 0))}
+        except (OSError, ValueError, TypeError, OverflowError):
+            pass
+        return self._missing_thumb()
+
+    def thumb_context(self, entity_id, model_id=None):
+        entity, model, _ = self._selection(entity_id, model_id)
+        fingerprint = self._thumb_fingerprint(entity, self._adapter)
+        return {"library_id": self._configured["active_library"], "revision": fingerprint["revision"],
+                "model_id": model["id"], "thumb_fingerprint": stable_id((fingerprint, model["id"]))}
 
     def thumb_info(self, entity_id: str) -> dict:
         """返回实体的有效 3D 封面信息；低于当前 schema 版本（如旧黑图）视为待生成不展示。"""
         return self._thumb_info_for_entity(self._entities.get(entity_id))
 
-    def save_3d_thumb(self, entity_id: str, data_url: str, has_textures: bool = True, degraded: bool = False) -> dict:
+    def save_3d_thumb(self, entity_id: str, data_url: str, has_textures: bool = True, degraded: bool = False,
+                      library_id=None, revision=None, model_id=None, thumb_fingerprint=None) -> dict:
         if not isinstance(data_url, str):
             raise ValueError("缩略图数据无效。")
         if data_url.startswith("data:image/webp;base64,"):
@@ -105,21 +140,31 @@ class ThumbStore:
         if len(raw) < 128 or len(raw) > 4 * 1024 * 1024:
             raise ValueError("缩略图大小超出允许范围。")
 
-        with self._lock:
+        with self._asset_lock:
             entity = self._get(entity_id)
+            if any(v is not None for v in (library_id, revision, model_id, thumb_fingerprint)):
+                if self.thumb_context(entity_id, model_id) != {
+                    "library_id": library_id, "revision": revision,
+                    "model_id": model_id, "thumb_fingerprint": thumb_fingerprint,
+                }:
+                    raise ValueError("游戏库或模型已变化，已丢弃过期封面。")
             if not entity.thumb_key:
                 raise ValueError("该条目不支持保存封面。")
             thumbs_dir = self._active_thumbs_dir()
             thumbs_dir.mkdir(parents=True, exist_ok=True)
             filename = f"3d_{entity.thumb_key}{ext}"
-            target = thumbs_dir / filename
-            pending = target.with_suffix(".pending")
-            pending.write_bytes(raw)
-            pending.replace(target)
-
+            target = self._thumb_path(thumbs_dir, entity.thumb_key, filename)
+            if not target:
+                raise ValueError("封面文件名或路径无效。")
+            pending = thumbs_dir / f"{uuid4().hex}.pending"
+            try:
+                pending.write_bytes(raw)
+                pending.replace(target)
+            finally:
+                pending.unlink(missing_ok=True)
             other_ext = ".png" if ext == ".webp" else ".webp"
-            old_file = thumbs_dir / f"3d_{entity.thumb_key}{other_ext}"
-            if old_file.is_file():
+            old_file = self._thumb_path(thumbs_dir, entity.thumb_key, f"3d_{entity.thumb_key}{other_ext}")
+            if old_file:
                 old_file.unlink(missing_ok=True)
 
             ts = int(time.time() * 1000)
@@ -135,7 +180,7 @@ class ThumbStore:
             return self.thumb_info(entity_id)
 
     def invalidate_entity_thumb(self, entity_id: str, clear_model_cache: bool = True) -> dict:
-        with self._asset_lock, self._lock:
+        with self._asset_lock:
             entity = self._get(entity_id)
             self._remove_thumb_files_locked(entity.thumb_key)
             if clear_model_cache and entity.native and entity.models:
@@ -145,7 +190,7 @@ class ThumbStore:
             return {"id": entity_id, "cleared": True}
 
     def invalidate_section_thumbs(self, section: str, mode: str = "stale", clear_model_cache: bool = True) -> dict:
-        with self._asset_lock, self._lock:
+        with self._asset_lock:
             items = self._sections.get(section, ())
             cleared_ids = []
             for entity in items:
@@ -166,9 +211,10 @@ class ThumbStore:
         if not thumb_key:
             return
         thumbs_dir = self._active_thumbs_dir()
-        meta = self._thumb_meta.pop(thumb_key, None)
-        if isinstance(meta, dict) and meta.get("file"):
-            (thumbs_dir / meta["file"]).unlink(missing_ok=True)
-        for ext in (".webp", ".png"):
-            (thumbs_dir / f"3d_{thumb_key}{ext}").unlink(missing_ok=True)
-            (thumbs_dir / f"2d_{thumb_key}{ext}").unlink(missing_ok=True)
+        self._thumb_meta.pop(thumb_key, None)
+        for prefix in ("3d", "2d"):
+            for ext in (".webp", ".png"):
+                path = self._thumb_path(thumbs_dir, thumb_key, f"{prefix}_{thumb_key}{ext}")
+                if path and path.is_file():
+                    self.bridge.forget_folder(path)
+                    path.unlink(missing_ok=True)

@@ -44,6 +44,52 @@ export function toonMaterial(options, lightSource, uniforms) {
   return mat;
 }
 
+// cache 仅属于一次模型加载。下载、等待整批提交及已绑定槽都可能持有同一张图。
+export function queueAtlas(pending, cache, slot, id, load, bind) {
+  let entry = cache.get(id);
+  if (!entry) {
+    entry = { id, users: 0, texture: null };
+    cache.set(id, entry);
+    entry.ready = load().then(texture => {
+      if (cache.get(id) === entry) entry.texture = texture;
+      else texture?.dispose();
+    }).catch(() => {
+      if (cache.get(id) === entry) cache.delete(id);
+    });
+  }
+  slot.request = entry;
+  if (slot.bound === entry) return;
+  entry.users++;
+  pending.push({ slot, entry, bind });
+}
+
+function releaseAtlas(cache, entry) {
+  if (--entry.users === 0 && cache.get(entry.id) === entry) {
+    cache.delete(entry.id);
+    entry.texture?.dispose();
+  }
+}
+
+export async function commitAtlases(pending, cache, current) {
+  await Promise.all(pending.map(({ entry }) => entry.ready));
+  for (const { slot, entry, bind } of pending) {
+    if (!current() || !entry.texture || slot.request !== entry || slot.bound === entry) {
+      releaseAtlas(cache, entry);
+      continue;
+    }
+    bind(entry.texture);
+    if (slot.bound) releaseAtlas(cache, slot.bound);
+    slot.bound = entry;
+  }
+}
+
+export function collectAtlases(cache, textures) {
+  for (const entry of cache.values()) {
+    if (entry.texture) textures.add(entry.texture);
+  }
+  cache.clear();
+}
+
 // 分区图保存的是数据。交给浏览器异步解码，不能预乘透明度或改变色域。
 export async function loadAtlas(loader, url, flipY) {
   // 内嵌图片只能按 img-src 读取，不能走 fetch。

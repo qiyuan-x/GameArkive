@@ -144,35 +144,63 @@ class FBXLoader extends Loader {
 	 */
 	parse( FBXBuffer, path ) {
 
-		if ( isFbxFormatBinary( FBXBuffer ) ) {
+		// The parser owns one reference; each asynchronous image load borrows one.
+		const blobs = new Map();
+		try {
 
-			fbxTree = new BinaryParser().parse( FBXBuffer );
+			if ( isFbxFormatBinary( FBXBuffer ) ) {
 
-		} else {
+				fbxTree = new BinaryParser().parse( FBXBuffer );
 
-			const FBXText = convertArrayBufferToString( FBXBuffer );
+			} else {
 
-			if ( ! isFbxFormatASCII( FBXText ) ) {
+				const FBXText = convertArrayBufferToString( FBXBuffer );
 
-				throw new Error( 'THREE.FBXLoader: Unknown format.' );
+				if ( ! isFbxFormatASCII( FBXText ) ) {
+
+					throw new Error( 'THREE.FBXLoader: Unknown format.' );
+
+				}
+
+				if ( getFbxVersion( FBXText ) < 7000 ) {
+
+					throw new Error( 'THREE.FBXLoader: FBX version not supported, FileVersion: ' + getFbxVersion( FBXText ) );
+
+				}
+
+				fbxTree = new TextParser().parse( FBXText );
 
 			}
 
-			if ( getFbxVersion( FBXText ) < 7000 ) {
+			// console.log( fbxTree );
 
-				throw new Error( 'THREE.FBXLoader: FBX version not supported, FileVersion: ' + getFbxVersion( FBXText ) );
+			const textureLoader = new TextureLoader( this.manager ).setPath( this.resourcePath || path ).setCrossOrigin( this.crossOrigin );
 
-			}
+			return new FBXTreeParser( textureLoader, this.manager, blobs ).parse( fbxTree );
 
-			fbxTree = new TextParser().parse( FBXText );
+		} finally {
+
+			fbxTree = null;
+			connections = null;
+			sceneGraph = null;
+			for ( const url of blobs.keys() ) releaseBlob( blobs, url );
 
 		}
 
-		// console.log( fbxTree );
+	}
 
-		const textureLoader = new TextureLoader( this.manager ).setPath( this.resourcePath || path ).setCrossOrigin( this.crossOrigin );
+}
 
-		return new FBXTreeParser( textureLoader, this.manager ).parse( fbxTree );
+function releaseBlob( blobs, url ) {
+
+	const count = blobs.get( url );
+	if ( count > 1 ) {
+
+		blobs.set( url, count - 1 );
+
+	} else if ( blobs.delete( url ) ) {
+
+		window.URL.revokeObjectURL( url );
 
 	}
 
@@ -181,7 +209,9 @@ class FBXLoader extends Loader {
 // Parse the FBXTree object returned by the BinaryParser or TextParser and return a Group
 class FBXTreeParser {
 
-	constructor( textureLoader, manager ) {
+	constructor( textureLoader, manager, blobs ) {
+
+		this.blobs = blobs;
 
 		this.textureLoader = textureLoader;
 		this.manager = manager;
@@ -367,7 +397,9 @@ class FBXTreeParser {
 		} else { // Binary Format
 
 			const array = new Uint8Array( content );
-			return window.URL.createObjectURL( new Blob( [ array ], { type: type } ) );
+			const url = window.URL.createObjectURL( new Blob( [ array ], { type: type } ) );
+			this.blobs.set( url, 1 );
+			return url;
 
 		}
 
@@ -478,12 +510,29 @@ class FBXTreeParser {
 
 		}
 
-		const texture = loader.load( fileName );
+		const blobs = this.blobs;
+		let done;
+		if ( blobs.has( fileName ) ) {
 
-		// revert to initial path
-		loader.setPath( loaderPath );
+			blobs.set( fileName, blobs.get( fileName ) + 1 );
+			done = () => releaseBlob( blobs, fileName );
 
-		return texture;
+		}
+
+		try {
+
+			return loader.load( fileName, done, undefined, done );
+
+		} catch ( error ) {
+
+			if ( done ) done();
+			throw error;
+
+		} finally {
+
+			loader.setPath( loaderPath );
+
+		}
 
 	}
 

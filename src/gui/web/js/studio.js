@@ -5,7 +5,7 @@
  * - 返回列表时不重绘整页、保留滚动位置。
  */
 
-import { $, api, errorText, notice } from './api.js';
+import { $, api, errorText, ignoreShortcut, notice } from './api.js';
 import { catalogFor } from './games/catalogs.mjs';
 import { state } from './state.js';
 import { degradedPreview, thumbRefresher } from './thumb_queue.js';
@@ -21,6 +21,7 @@ const renderModes = new Map();
 let texFillTimer = null;
 let texFillPending = false;
 let degradedModel = false;
+let thumbContext = null;
 let captureAfterFill = null;
 let texFillRevision = 0;
 const activeCatalog = () => catalogFor(state.config?.adapter);
@@ -265,18 +266,19 @@ export function initStudio(cbs) {
     else if (state.lightboxMode === 'media') await exportMedia(state.lightboxData.id, state.lightboxData.library_id || null);
   });
   window.addEventListener('keydown', e => {
-    const tag = (e.target?.tagName || '').toLowerCase();
-    const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
-    if (!typing && !$('lightbox').hidden && handleLightboxKey(e)) return;
-    if (!typing && state.view === 'studio') {
+    if (e.isComposing || e.defaultPrevented || e.repeat || !$('library-modal').hidden) return;
+    if (!$('lightbox').hidden) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeLightbox();
+      } else if (!ignoreShortcut(e)) handleLightboxKey(e);
+      return;
+    }
+    if (ignoreShortcut(e)) return;
+    if (state.view === 'studio') {
       if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if ($('lightbox').hidden) {
-          e.preventDefault();
-          if (document.activeElement && document.activeElement.tagName === 'BUTTON') {
-            document.activeElement.blur();
-          }
-          viewer?.toggle();
-        }
+        e.preventDefault();
+        viewer?.toggle();
         return;
       }
       if (e.key.toLowerCase() === 'n' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -286,8 +288,7 @@ export function initStudio(cbs) {
       }
     }
     if (e.key === 'Escape') {
-      if (!$('lightbox').hidden) closeLightbox();
-      else if (viewer?.getMoveState?.().selected) {
+      if (viewer?.getMoveState?.().selected) {
         viewer.clearMoveSelection();
         drawMeshes();
       }
@@ -411,6 +412,10 @@ export function resetStudioCache() {
   state.changing = false;
   syncShowcaseControls();
   disposeViewer();
+  thumbContext = null;
+  for (const id of ['action-list', 'model-list', 'mesh-list', 'texture-grid', 'showcase-bar']) {
+    $(id).replaceChildren();
+  }
 }
 
 function updateStudioMetaLine() {
@@ -701,6 +706,7 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
     if (initialTextures !== state.textures) await viewer.updateMaterialMaps?.(state.textures);
     if (version !== state.revision) return;
 
+    thumbContext = result.thumb_context;
     state.loadedEntityId = state.entity.id;
     state.loadedModelId = state.model.id;
     state.shownActionId = action?.id || null;
@@ -761,7 +767,7 @@ async function captureCurrentAsThumb(useCurrentCamera = false, silent = false, t
     const shot = viewer.captureThumbnail(320, 440, useCurrentCamera, shader);
     if (!shot) return;
     const hasTex = Boolean(state.textures.length > 0 || viewer.hasMappedTextures());
-    const saved = await api('save_thumb', eid, shot, hasTex && !degradedModel, degradedModel);
+    const saved = await api('save_thumb', eid, shot, hasTex && !degradedModel, degradedModel, thumbContext);
     if (state.entity !== entity) return;
     if (saved?.url) {
       const patch = item => {

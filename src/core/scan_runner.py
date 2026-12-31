@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from collections import deque
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from .bridge_daemon import _BRIDGE_JOB
 from .contracts import read_json, stable_id, stamp, write_json
+from .fs_utils import is_reparse
 
 
 PROGRESS_RE = re.compile(rb"^PROGRESS\s+(\d+)/(\d+)\s+(\d+)")
@@ -34,8 +36,41 @@ def _recent_rate(samples: deque, now: float, done: int) -> float:
 
 
 class ScanRunner:
-    def cancel(self) -> bool:
+    @contextmanager
+    def scan_session(self):
+        owner = threading.get_ident()
         with self._proc_lock:
+            if self._closed:
+                raise RuntimeError("读取器已关闭。")
+            nested = self._scan_owner == owner
+            if self._scan_owner is not None and not nested:
+                raise RuntimeError("已有扫描任务。")
+            if not nested:
+                self._scan_id += 1
+                self._scan_owner = owner
+                self._cancelled = self._committing = False
+                self.progress = {"phase": "checking"}
+            task_id = self._scan_id
+        try:
+            self.check_cancelled()
+            yield task_id
+        finally:
+            if not nested:
+                with self._proc_lock:
+                    self._scan_owner = None
+                    self._committing = False
+                    self.progress = {}
+
+    def _begin_publish(self):
+        with self._proc_lock:
+            if self._cancelled or self._closed:
+                raise RuntimeError("已取消扫描。")
+            self._committing = self._scan_owner is not None
+
+    def cancel(self, task_id=None) -> bool:
+        with self._proc_lock:
+            if self._scan_owner is None or self._committing or (task_id is not None and task_id != self._scan_id):
+                return False
             self._cancelled = True
             proc = self._active_scan
         if proc and proc.poll() is None:
@@ -48,7 +83,7 @@ class ScanRunner:
 
     def check_cancelled(self) -> None:
         with self._proc_lock:
-            if self._cancelled:
+            if self._cancelled or self._closed:
                 raise RuntimeError("已取消扫描。")
 
     def _run_scan_bridge(self, args: list, cwd: Path, log: Path) -> None:
@@ -61,20 +96,21 @@ class ScanRunner:
 
         samples = deque()
         with log.open("wb") as stream:
-            with subprocess.Popen(
-                [str(self.exe), *map(str, args)],
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            ) as process:
+            with self._proc_lock:
+                if self._closed or self._cancelled:
+                    raise RuntimeError("已取消扫描。")
+                process = subprocess.Popen(
+                    [str(self.exe), *map(str, args)],
+                    cwd=cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
                 _BRIDGE_JOB.assign(process)
-                with self._proc_lock:
-                    self._active_scan = process
-                    if self._cancelled:
-                        process.terminate()
+                self._active_scan = process
+            with process:
                 try:
                     if process.stdout:
                         for line in process.stdout:
@@ -117,15 +153,17 @@ class ScanRunner:
     def publish_catalog(self, library_id: str, staged: Path):
         """整个目录一起切换；配置写入失败时还原旧清单、分组和 CABMap。"""
         if not staged.is_dir():
-            self.check_cancelled()
+            self._begin_publish()
             yield
             return
         if not (staged / "catalog.json").is_file() or not (staged / "Maps/catalog.bin").is_file():
             raise ValueError("扫描结果不完整。")
         live = self.library_catalog_dir(library_id)
         backup = live.with_name("catalog.previous")
+        if backup.exists() and is_reparse(backup):
+            raise ValueError("旧索引目录被重定向。")
         self.stop_library_jobs()
-        self.check_cancelled()
+        self._begin_publish()
         live.parent.mkdir(parents=True, exist_ok=True)
         if backup.is_dir():
             if not live.is_dir():
@@ -156,10 +194,7 @@ class ScanRunner:
         staging: Path | None = None,
     ) -> dict:
         """按适配器提供的包列表与扫描规则 JSON 执行多核按需扫描与增量合并，产物隔离存入 data/libraries/<library_id>/catalog/。"""
-        with self._proc_lock:
-            self._cancelled = False
-            self.progress = {"phase": "checking"}
-        try:
+        with self.scan_session():
             scopes_clean = adapter.normalize_scopes(scopes)
             file_stats: dict[Path, list[int]] = {}
             sources = adapter.discover_packages(game_path, file_stats)
@@ -208,6 +243,7 @@ class ScanRunner:
                     and candidate.get("library_id", lib_id) == lib_id and candidate.get("rules_id") == rules_id):
                 cached = candidate
 
+            self.check_cancelled()
             cached_scopes = set(cached.get("scopes", [])) if cached else set()
             scopes_covered = cached is not None and set(scopes_clean).issubset(cached_scopes)
 
@@ -251,6 +287,7 @@ class ScanRunner:
                 self.progress = {"phase": "reading", "done": 0, "total": len(to_scan_paths), "matched": 0, "rate": 0, "eta": 0}
                 self.check_cancelled()
                 self._run_scan_bridge(bridge_args, temp, temp / "scan.log")
+                self.check_cancelled()
 
                 raw_out = temp / "catalog.json"
                 if not raw_out.is_file():
@@ -282,7 +319,9 @@ class ScanRunner:
                         if kept:
                             aux_cabs[aux_key] = kept
 
-                for item in raw_data.get("AssetEntries", []):
+                for pos, item in enumerate(raw_data.get("AssetEntries", [])):
+                    if pos % 1024 == 0:
+                        self.check_cancelled()
                     name = item.get("Name")
                     if not name:
                         continue
@@ -327,7 +366,9 @@ class ScanRunner:
                     k: {(c["source"], c["offset"]) for c in v}
                     for k, v in aux_cabs.items()
                 }
-                for aux in raw_data.get("AuxCabs", []):
+                for pos, aux in enumerate(raw_data.get("AuxCabs", [])):
+                    if pos % 1024 == 0:
+                        self.check_cancelled()
                     raw_key = str(aux.get("Key", "")).strip()
                     src = str(aux.get("Source", "")).replace("\\", "/")
                     off = int(aux.get("Offset", -1))
@@ -341,8 +382,12 @@ class ScanRunner:
                             seen_set.add((src, off))
                             aux_cabs.setdefault(k, []).append({"source": src, "offset": off, "cab": cab_name, "rank": rank})
 
+                history = []
+                if candidate and candidate.get("root") == str(game_path) and candidate.get("revision"):
+                    history = list(dict.fromkeys([candidate["revision"], *candidate.get("previous_revisions", [])]))[:8]
                 result = {
                     "id": uid,
+                    "previous_revisions": history,
                     "library_id": lib_id,
                     "root": str(game_path),
                     "adapter": adapter.id,
@@ -378,8 +423,6 @@ class ScanRunner:
                 "cached": False,
                 "incremental": use_incremental,
             }
-        finally:
-            self.progress = {}
 
     def load_catalog(self, library_id: str) -> dict | None:
         if not library_id:

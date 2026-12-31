@@ -7,6 +7,7 @@ import os
 import secrets
 import shutil
 import threading
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
@@ -30,6 +31,7 @@ class PreviewSite:
         self.images: dict = {}
         self.image_tokens: dict = {}
         self.lock = threading.Lock()
+        self._serving = Counter()
         site = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -40,12 +42,32 @@ class PreviewSite:
                 self._send()
 
             def _send(self):
+                self.lease = None
+                try:
+                    self._serve()
+                finally:
+                    if self.lease:
+                        with site.lock:
+                            site._serving[self.lease] -= 1
+                            if not site._serving[self.lease]:
+                                del site._serving[self.lease]
+
+            def _lookup(self, files, token):
+                with site.lock:
+                    path, version = files[token]
+                    self.lease = path
+                    site._serving[path] += 1
+                info = path.stat()
+                if (info.st_size, info.st_mtime_ns) != version:
+                    raise ValueError("预览已更新")
+                return path
+
+            def _serve(self):
                 path = urlsplit(self.path).path
                 try:
                     if path.startswith("/asset/"):
                         _, _, token, filename = path.split("/", 3)
-                        with site.lock:
-                            main_file, _ = site.assets[token]
+                        main_file = self._lookup(site.assets, token)
                         name = unquote(filename)
                         if name == main_file.name:
                             target = main_file
@@ -55,8 +77,7 @@ class PreviewSite:
                             raise ValueError("非法预览路径")
                     elif path.startswith("/image/"):
                         _, _, token, filename = path.split("/", 3)
-                        with site.lock:
-                            img_file = site.images[token]
+                        img_file = self._lookup(site.images, token)
                         if unquote(filename) != img_file.name:
                             raise ValueError("非法图片路径")
                         target = img_file
@@ -117,38 +138,38 @@ class PreviewSite:
         resolved = Path(file_path).resolve(strict=True)
         if resolved.suffix.lower() not in {".fbx", ".motion"}:
             raise ValueError("仅支持预览模型和动作轨道。")
-        info = resolved.stat()
-        key = (resolved, info.st_size, info.st_mtime_ns)
-        with self.lock:
-            token = self.tokens.get(key)
-            if token is None:
-                token = secrets.token_urlsafe(18)
-                self.tokens[key] = token
-                self.assets[token] = (resolved, key[1:])
+        token = self._register(resolved, self.tokens, self.assets)
         return token, f"/asset/{token}/{quote(resolved.name)}"
 
     def register_image(self, img_path: Path | str, cache_bust: int | None = None) -> str:
         resolved = Path(img_path).resolve(strict=True)
         if resolved.suffix.lower() not in IMAGE_EXT:
             raise ValueError("不支持的图片格式。")
-        info = resolved.stat()
-        key = (resolved, info.st_size, info.st_mtime_ns)
-        with self.lock:
-            token = self.image_tokens.get(key)
-            if token is None:
-                token = secrets.token_urlsafe(18)
-                self.image_tokens[key] = token
-                self.images[token] = resolved
+        token = self._register(resolved, self.image_tokens, self.images)
         suffix = f"?v={cache_bust}" if cache_bust else ""
         return f"/image/{token}/{quote(resolved.name)}{suffix}"
 
-    def forget_folder(self, folder: Path) -> None:
-        # 目录可能被再次扫描并复用，不让旧预览地址指向新文件。
+    def _register(self, path, tokens, files):
+        with self.lock:
+            info = path.stat()
+            version = info.st_size, info.st_mtime_ns
+            old = tokens.get(path)
+            if old:
+                if files[old][1] == version:
+                    return old
+                del files[old]
+            token = secrets.token_urlsafe(18)
+            tokens[path] = token
+            files[token] = (path, version)
+            return token
+
+    def forget_folder(self, folder: Path) -> bool:
         with self.lock:
             for tokens, files in ((self.tokens, self.assets), (self.image_tokens, self.images)):
-                for key in list(tokens):
-                    if key[0].is_relative_to(folder):
-                        files.pop(tokens.pop(key), None)
+                for path in list(tokens):
+                    if path.is_relative_to(folder):
+                        files.pop(tokens.pop(path), None)
+            return not any(path.is_relative_to(folder) for path in self._serving)
 
     def texture_url(self, token: str, filename: str) -> str:
         return f"/asset/{token}/{quote(filename)}"

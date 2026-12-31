@@ -2,6 +2,16 @@
 
 export const $ = id => document.getElementById(id);
 
+export function modalOpen() {
+  return ['library-modal', 'lightbox'].some(id => $(id)?.hidden === false);
+}
+
+export function ignoreShortcut(event) {
+  return event.defaultPrevented || event.isComposing || event.repeat || event.target?.isContentEditable
+    || event.target?.closest?.('[role="button"]')
+    || /^(input|textarea|select|button|a)$/i.test(event.target?.tagName || '');
+}
+
 export function el(tag, className = '', text = null) {
   const node = document.createElement(tag);
   if (className) node.className = className;

@@ -81,6 +81,9 @@ export function closeLightbox() {
   ++mediaRevision;
   closeMediaViewer();
   $('lightbox').hidden = true;
+  const img = $('lightbox-img');
+  img.onload = null;
+  img.removeAttribute?.('src');
   state.lightboxMode = null;
   state.lightboxData = null;
 }

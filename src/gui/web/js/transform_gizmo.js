@@ -1,3 +1,4 @@
+import { ignoreShortcut, modalOpen } from './api.js';
 import * as THREE from 'three';
 import { MToonMaterial, MToonMaterialOutlineWidthMode } from '@pixiv/three-vrm-materials-mtoon';
 
@@ -676,9 +677,7 @@ export class TransformGizmo {
   }
 
   _handleBlenderKeyDown(ev) {
-    if (this.suspended) return;
-    const tag = (ev.target?.tagName || '').toLowerCase();
-    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (this.suspended || modalOpen() || ignoreShortcut(ev)) return;
     const k = ev.key.toLowerCase();
 
     // Ctrl+Z 撤回（默认最多保留 50 步）
@@ -767,6 +766,7 @@ export class TransformGizmo {
         };
         this._pickDown = null;
         this.controls.enabled = false;
+        this.requestRender();
         ev.stopPropagation();
         ev.preventDefault();
         return;
@@ -778,11 +778,10 @@ export class TransformGizmo {
   }
 
   _handleGizmoPointerMove(ev) {
+    if (!this._dragState || this.suspended) return;
     const ndc = this._pointerToNdc(ev);
     this._lastPointerNdc.copy(ndc);
     this._lastClient = { x: ev.clientX, y: ev.clientY };
-    if (!this._dragState) return;
-
     if (this._dragState.mode === 'translate') {
       this._raycaster.setFromCamera(ndc, this.camera);
       const curPoint = new THREE.Vector3();
@@ -855,6 +854,12 @@ export class TransformGizmo {
   _drawAxisGizmo() {
     const canvas = this._axisCanvas;
     if (!canvas) return;
+    const q = this.camera.quaternion;
+    const last = this._axisView;
+    const width = this.frame.clientWidth, height = this.frame.clientHeight;
+    if (last && last.q.equals(q) && last.width === width && last.height === height &&
+        last.w === canvas.width && last.h === canvas.height && last.theme === this.backdropKey) return;
+    this._axisView = { q: q.clone(), width, height, w: canvas.width, h: canvas.height, theme: this.backdropKey };
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     const w = canvas.width;

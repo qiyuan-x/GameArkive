@@ -23,7 +23,7 @@ class TextureQueue:
             self._tex_cond.notify_all()
             self._tex_cond.wait_for(lambda: not matches(self._tex_active_key))
             self._tex_errors = {k: v for k, v in self._tex_errors.items() if not matches(k)}
-        self.daemon.close()
+        self.daemon.reset()
 
     def texture_error(self, folder: Path) -> str:
         with self._tex_cond:

@@ -18,18 +18,23 @@ TEXTURE_LABELS = {
 
 
 class PreviewCache:
+    @staticmethod
+    def preview_key(version, model_id, source_stamp):
+        return stable_id((PREVIEW_CACHE_SCHEMA, version, model_id, source_stamp))
+
     def model_cache_folder(self, catalog: dict, model: dict) -> Path:
         lib_id = str(catalog.get("library_id") or "").strip()
         base_preview = self.library_preview_dir(lib_id)
         # 资源 ID 保持稳定，产物随本库的包集合版本失效（包括间接依赖）。
         version = catalog.get("revision") or catalog["id"]
-        model_key = stable_id((PREVIEW_CACHE_SCHEMA, version, model["id"], catalog["files"][model["source"]]))
+        model_key = self.preview_key(version, model["id"], catalog["files"][model["source"]])
         return scoped(base_preview, model_key)
 
     def invalidate_model_cache(self, catalog: dict, model: dict) -> None:
         if not catalog or not model or model.get("source") not in catalog.get("files", {}):
             return
         folder = self.model_cache_folder(catalog, model)
+        self.forget_folder(folder)
         if folder.exists():
             self.stop_library_jobs(catalog["library_id"])
             shutil.rmtree(folder)

@@ -34,6 +34,7 @@ function selectableCard(cls, onActivate) {
     onActivate(ev);
   });
   card.addEventListener('keydown', ev => {
+    if (ev.target !== card || ev.defaultPrevented || ev.isComposing || ev.repeat) return;
     if (ev.key === 'Enter' || ev.key === ' ') {
       ev.preventDefault();
       onActivate(ev);

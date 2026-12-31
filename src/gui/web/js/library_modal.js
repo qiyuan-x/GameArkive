@@ -7,6 +7,14 @@ let onLibraryChanged = null;
 let beforeChange = null;
 let busy = false;
 let usageEpoch = 0;
+let scanTask = null;
+
+function showUsage(info) {
+  $('stat-cache').textContent = formatBytes(info.total_bytes ?? info.bytes)
+    + ' · 当前预览和封面 ' + formatBytes(info.active_bytes)
+    + ' · 可清理 ' + formatBytes(info.reclaimable_bytes)
+    + ' · WebView（另计）' + formatBytes(info.webview_bytes);
+}
 
 function setBusy(value) {
   busy = value;
@@ -35,6 +43,13 @@ export function initLibraryModal(changeCallback, beforeCallback) {
   onLibraryChanged = changeCallback;
   beforeChange = beforeCallback;
 
+  window.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !$('library-modal').hidden && !event.defaultPrevented && !event.isComposing) {
+      event.preventDefault();
+      closeLibraryModal();
+    }
+  });
+
   $('library-modal-close').addEventListener('click', closeLibraryModal);
   $('library-modal').addEventListener('click', e => {
     if (e.target === $('library-modal') && !state.syncing) closeLibraryModal();
@@ -57,11 +72,11 @@ export function initLibraryModal(changeCallback, beforeCallback) {
   });
 
   $('source-path').addEventListener('keydown', e => {
-    if (e.key === 'Enter') runSync($('source-path').value);
+    if (!e.defaultPrevented && !e.isComposing && e.key === 'Enter') runSync($('source-path').value);
   });
 
   $('start-scan').addEventListener('click', () => runSync($('source-path').value));
-  $('cancel-scan').addEventListener('click', () => api('cancel_sync').catch(() => {}));
+  $('cancel-scan').addEventListener('click', () => api('cancel_sync', scanTask).catch(() => {}));
 
   $('change-export-dir').addEventListener('click', async () => {
     try {
@@ -92,6 +107,21 @@ export function initLibraryModal(changeCallback, beforeCallback) {
       await api('open_cache_dir');
     } catch (err) {
       notice(errorText(err), { error: true });
+    }
+  });
+
+  $('prune-cache').addEventListener('click', async () => {
+    if (busy) return;
+    setBusy(true);
+    ++usageEpoch;
+    try {
+      const info = await api('prune_stale_cache');
+      showUsage(info);
+      setStatus('已清理失效缓存：' + formatBytes(info.removed_bytes));
+    } catch (err) {
+      setStatus(errorText(err), true);
+    } finally {
+      setBusy(false);
     }
   });
 
@@ -159,7 +189,7 @@ export function populateModal(cfg) {
   if (!$('library-modal').hidden) {
     api('cache_usage').then(info => {
       if (epoch === usageEpoch) {
-        $('stat-cache').textContent = formatBytes(info.bytes);
+        showUsage(info);
       }
     }).catch(() => { if (epoch === usageEpoch) $('stat-cache').textContent = '统计失败'; });
   }
@@ -173,7 +203,7 @@ export function populateModal(cfg) {
 export function openLibraryModal() {
   $('library-modal').hidden = false;
   populateModal(state.config);
-  setStatus('');
+  setStatus(state.config?.settings_error || '', Boolean(state.config?.settings_error));
   $('source-path').value = '';
 }
 
@@ -185,6 +215,7 @@ export function closeLibraryModal() {
 export async function runSync(path = null, adapterOverride = null) {
   if (busy) return;
   state.syncing = true;
+  scanTask = null;
   setBusy(true);
   beforeChange?.();
   $('cancel-scan').hidden = false;
@@ -198,6 +229,7 @@ export async function runSync(path = null, adapterOverride = null) {
     try {
       const st = await api('scan_progress');
       if (!watching) return;
+      if (st.task_id) scanTask = st.task_id;
       if (st.phase === 'reading' && st.total > 0) {
         const pct = Math.round(st.done / st.total * 100);
         $('scan-progress-bar').style.width = `${Math.min(96, pct)}%`;

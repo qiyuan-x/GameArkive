@@ -168,5 +168,7 @@ def launch(home=None, reader_dir=None, sample_dir=None, hidden=False, check=None
         else:
             webview.start(gui="edgechromium", private_mode=False, storage_path=str(storage))
     finally:
-        library.close()
-        site.close()
+        try:
+            library.close()
+        finally:
+            site.close()

@@ -174,6 +174,7 @@ export class ViewerCamera {
     if (needReset) {
       this._uiCam.mode = 'reset';
       this._uiCam.active = !immediate;
+      this.requestRender();
       if (immediate) this.setCameraPreset('front');
     } else {
       this._uiCam.active = false;
@@ -278,6 +279,11 @@ export class ViewerCamera {
 
   _computeUpgradeCamPose(tab) {
     return rendererFor(this.adapterId).showcasePose?.(this, tab) ?? this._cameraPose();
+  }
+
+  _cameraMoving() {
+    // 展示预设会保持 active；其镜头进度由动作时间驱动，暂停时无需空转。
+    return this._uiCam?.active && !this._uiCam.userOverride && this._uiCam.mode === 'reset';
   }
 
   _updateUpgradeCamera(delta) {

@@ -2,8 +2,92 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import dataclass
+from types import MappingProxyType
+
+
+@dataclass(frozen=True)
+class IndexProjection:
+    key: tuple
+    catalog: dict
+    adapter: object
+    sections: tuple
+    media_by_id: dict
+    fingerprints: dict
+    models: tuple
+
 
 class SearchService:
+    # 仅保留最近四库的卡片、媒体路由及缓存键原料，不持有动作、完整包表和场景。
+    PROJECTION_LIMIT = 4
+
+    def _invalidate_projections(self):
+        self._generation += 1
+        self._projections.clear()
+
+    def _search_libraries(self):
+        with self._lock:
+            active = self._configured["active_library"]
+            libs = [lib for lib in self._configured["libraries"]
+                    if lib.get("catalog") or (lib["id"] == active and self._catalog)]
+            return self._generation, sorted(libs, key=lambda lib: lib["id"] != active)
+
+    def _projection(self, lib, generation):
+        lid = lib["id"]
+        with self._library_io(lid):
+            key = self._index_key(lib)
+            with self._lock:
+                if generation != self._generation:
+                    return None
+                view = self._projections.get(lid)
+                if view and view.key == key:
+                    self._projections.move_to_end(lid)
+                    return view
+                active = key == self._active_key
+                if active:
+                    native, adapter = self._catalog, self._adapter
+                    sections, media = self._sections, self._media_by_id
+            if not active:
+                native, adapter, snap = self._load_snapshot(lib, read_only=True)
+                if not native:
+                    return None
+                sections, media = snap.sections, snap.media_by_id
+            view = self._build_projection(key, native, adapter, sections if lib.get("path") else {}, media)
+            if key != self._index_key(lib):
+                raise RuntimeError("索引或映射已变化，请重试。")
+            with self._lock:
+                if generation != self._generation:
+                    return None
+                self._projections[lid] = view
+                self._projections.move_to_end(lid)
+                while len(self._projections) > self.PROJECTION_LIMIT:
+                    self._projections.popitem(last=False)
+            return view
+
+    def _build_projection(self, key, native, adapter, sections, media):
+        files = native.get("files", {})
+        sources = {row.get("source") for row in media.values()}
+        catalog = {**native, "files": {k: files[k] for k in sources if k in files}}
+        blocks, models, fingerprints = [], [], {}
+        for spec in adapter.sections():
+            rows = []
+            for item in sections.get(spec.id, ()):
+                if spec.view_mode == "media_2d":
+                    rows.append((self._media_text(item), self._media_card(item), None))
+                else:
+                    card = item.card()
+                    rows.append((self._entity_text(card), card, item.thumb_key))
+                    if item.thumb_key:
+                        fingerprints[item.thumb_key] = self._thumb_fingerprint(item, adapter)
+                    for model in item.models.values():
+                        if model.get("source") in files:
+                            models.append((model["id"], files[model["source"]]))
+            if rows:
+                blocks.append((spec, tuple(rows)))
+        return IndexProjection(key, MappingProxyType(catalog), adapter, tuple(blocks),
+                               MappingProxyType(media), MappingProxyType(fingerprints), tuple(models))
+
     @staticmethod
     def _media_card(item: dict) -> dict:
         fields = ("id", "name", "group", "kind", "width", "height", "number", "rarity",
@@ -15,37 +99,40 @@ class SearchService:
         return card
 
     @staticmethod
-    def _entity_matches(card: dict, term: str) -> bool:
-        return term in " ".join((
+    def _entity_text(card: dict) -> str:
+        return " ".join((
             card["name"], card["english_name"], card["full_name"], card["code"],
             *card["model_names"], *card["variants"], *card.get("search_aliases", ()),
         )).casefold()
 
     @staticmethod
-    def _media_matches(item: dict, term: str) -> bool:
+    def _entity_matches(card, term):
+        return term in SearchService._entity_text(card)
+
+    @staticmethod
+    def _media_text(item: dict) -> str:
         parts = [str(p.get("raw_name") or p.get("name") or "") for p in (item.get("parts") or ())]
         fields = (
             item.get("name", ""), item.get("raw_name", ""), item.get("english_name", ""),
             item.get("subtitle", ""), item.get("number", ""), item.get("path_name", ""),
             *parts,
         )
-        return any(term in str(v).casefold() for v in fields if v)
+        return "\0".join(str(v).casefold() for v in fields if v)
 
     def section_items(self, section: str | None = None, limit: int | None = None, query: str = "") -> list[dict]:
         with self._lock:
             sec_id = section or self._adapter.default_section_id()
             spec = self._adapter.section_spec(sec_id)
             items = self._sections.get(sec_id, ())
-            if spec and spec.view_mode == "media_2d":
-                if query:
-                    term = query.strip().casefold()
-                    return [self._media_card(item) for item in items if self._media_matches(item, term)]
-                return [self._media_card(item) for item in items[:limit]]
+        term = query.strip().casefold() if query else ""
+        if spec and spec.view_mode == "media_2d":
             if query:
-                term = query.strip().casefold()
-                cards = (e.card() for e in items)
-                return [c for c in cards if self._entity_matches(c, term)]
-            return [e.card() for e in items[:limit]]
+                return [self._media_card(item) for item in items if term in self._media_text(item)]
+            return [self._media_card(item) for item in items[:limit]]
+        if query:
+            cards = (e.card() for e in items)
+            return [c for c in cards if self._entity_matches(c, term)]
+        return [e.card() for e in items[:limit]]
 
     def search_indexed(self, query: str, limit_per_section: int = 80) -> list[dict]:
         """跨所有已建索引的游戏库检索 3D 与 2D 条目，直接读取持久化索引表，不触发磁盘扫描。"""
@@ -53,73 +140,34 @@ class SearchService:
         if not term:
             return []
         max_items = max(1, int(limit_per_section))
-        with self._lock:
-            active = self._active_lib()
-            active_id = active["id"] if active else ""
-            libs = list(self._configured["libraries"])
-
-            def _search_snapshot(lib_id: str, game_name: str, version: str, adapter, sec_map: dict, thumb_meta: dict) -> list[dict]:
-                blocks: list[dict] = []
-                for spec in adapter.sections():
-                    raw_items = sec_map.get(spec.id, ())
-                    if not raw_items:
+        generation, libs = self._search_libraries()
+        results = []
+        for lib in libs:
+            view = self._projection(lib, generation)
+            if not view:
+                continue
+            lid = lib["id"]
+            thumb_meta = self._load_thumb_meta(lid)
+            folder = self._active_thumbs_dir(lid)
+            for spec, rows in view.sections:
+                items, total = [], 0
+                for text, summary, thumb_key in rows:
+                    if term not in text:
                         continue
-                    matched_cards: list[dict] = []
-                    total_hits = 0
-                    if spec.view_mode == "media_2d":
-                        for item in raw_items:
-                            if not self._media_matches(item, term):
-                                continue
-                            total_hits += 1
-                            if len(matched_cards) < max_items:
-                                card = self._media_card(item)
-                                card["library_id"] = lib_id
-                                matched_cards.append(card)
-                    else:
-                        for entity in raw_items:
-                            card = entity.card()
-                            if not self._entity_matches(card, term):
-                                continue
-                            total_hits += 1
-                            if len(matched_cards) < max_items:
-                                card["library_id"] = lib_id
-                                card["_thumb_info"] = self._thumb_info_for_entity(entity, lib_id, thumb_meta, adapter)
-                                matched_cards.append(card)
-                    if matched_cards:
-                        blocks.append({
-                            "library_id": lib_id,
-                            "game_name": game_name,
-                            "adapter": adapter.id,
-                            "version": version,
-                            "section": spec.to_dict(),
-                            "total": total_hits,
-                            "items": matched_cards,
-                        })
-                return blocks
-
-            results: list[dict] = []
-            # 当前激活库排在最前，其余已建立索引的库紧随其后
-            ordered_libs = sorted(libs, key=lambda x: (0 if x.get("id") == active_id else 1))
-            for lib in ordered_libs:
-                lib_id = lib.get("id") or ""
-                if not lib.get("path"):
-                    continue
-                if lib_id == active_id and self._catalog is not None:
-                    version = self._catalog.get("version", "") or lib.get("version", "")
-                    results.extend(_search_snapshot(
-                        lib_id, lib.get("name") or self._adapter.name, version,
-                        self._adapter, self._sections, self._thumb_meta,
-                    ))
-                    continue
-                if not lib.get("catalog"):
-                    continue
-                native, adapter, snap = self._load_snapshot(lib)
-                if not native:
-                    continue
-                tmeta = self._load_thumb_meta(lib_id)
-                version = native.get("version", "") or lib.get("version", "")
-                results.extend(_search_snapshot(
-                    lib_id, lib.get("name") or adapter.name, version,
-                    adapter, snap.sections, tmeta,
-                ))
-            return results
+                    total += 1
+                    if len(items) >= max_items:
+                        continue
+                    card = deepcopy(summary)
+                    card["library_id"] = lid
+                    if thumb_key is not None:
+                        card["_thumb_info"] = self._thumb_record(
+                            folder, thumb_key, thumb_meta.get(thumb_key), view.fingerprints.get(thumb_key))
+                    items.append(card)
+                if items:
+                    results.append({
+                        "library_id": lid, "game_name": lib.get("name") or view.adapter.name,
+                        "adapter": view.adapter.id, "version": view.catalog.get("version") or lib.get("version", ""),
+                        "section": spec.to_dict(), "total": total, "items": items,
+                    })
+        with self._lock:
+            return results if generation == self._generation else []
