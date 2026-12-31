@@ -80,7 +80,9 @@ def finalize(meta, states, outcomes, entries, sidecars, *, diagnostics, **extra)
         locators.add(locator)
         rows.append(entry)
     rows.sort(key=lambda row: (row["priority"], row["id"]))
-    if not rows and (meta.get("previous_revisions") or any(u["status"] != "ok_empty" for u in units.values())):
+    # 新失败源不推进源戳，但仍在 outcomes 中，不能把其余空单元当成全库确认。
+    if not rows and (not units or states.keys() != outcomes.keys()
+                     or any(u["status"] != "ok_empty" for u in units.values())):
         raise RuntimeError("SOURCE_INCOMPLETE: 未发现任何资源，保留原索引。")
     result = {
         **meta, "catalog_schema": CATALOG_SCHEMA, "catalog_id": meta["id"], "adapter_id": meta["adapter"],
@@ -102,7 +104,7 @@ def write_candidate(folder, catalog):
     write_json(folder / "catalog.json", catalog)
 
 
-def standard_candidate(candidate, meta, states, folder):
+def standard_candidate(candidate, meta, states, folder, *, previous_nonempty: bool):
     """协议 v2 的非 Unity 读取器提交完整候选；不尝试合并其私有表。"""
     statuses = candidate["units"]
     if (not isinstance(statuses, dict) or statuses.keys() != states.keys()
@@ -123,6 +125,8 @@ def standard_candidate(candidate, meta, states, folder):
     populated = {row["unit_ref"] for row in candidate["entries"]}
     if populated != {name for name, state in statuses.items() if state["status"] == "ok"}:
         raise RuntimeError("SOURCE_INCOMPLETE: 成功单元和条目不符。")
+    if previous_nonempty and not entries:
+        raise RuntimeError("SOURCE_INCOMPLETE: 结果意外为空，保留原索引。")
     table = candidate["locators"]
     if set(table) != {e["locator_ref"] for e in entries}:
         raise ValueError("读取器定位表与条目不符。")

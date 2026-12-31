@@ -271,8 +271,8 @@ class ScanRunner:
             if (not upgrade and candidate and compatible(candidate, info)
                     and candidate.get("root") == str(game_path)
                     and candidate.get("profile") == bridge_game_type and candidate.get("adapter") == adapter.id
-                    and candidate.get("library_id", lib_id) == lib_id and candidate.get("rules_id") == rules_id):
-                verify_files(folder, candidate["sidecars"])
+                    and candidate.get("library_id", lib_id) == lib_id and candidate.get("rules_id") == rules_id
+                    and self.sidecars_ready(candidate, update=True)):
                 cached = candidate
 
             self.check_cancelled()
@@ -347,7 +347,8 @@ class ScanRunner:
                 else:
                     if scan["status"] != "ok" or scan["failed_sources"]:
                         raise RuntimeError("SOURCE_INCOMPLETE: 原索引未改动。")
-                    result = standard_candidate(read_json(raw_out), meta, states, ready)
+                    result = standard_candidate(read_json(raw_out), meta, states, ready,
+                                                previous_nonempty=bool(candidate and candidate.get("entries")))
                 self.check_cancelled()
                 if (temp / "scan.log").is_file():
                     (temp / "scan.log").rename(ready / "scan.log")

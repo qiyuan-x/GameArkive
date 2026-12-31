@@ -292,7 +292,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
             if entity.sample:
                 fbx_file = model["path"]
                 return fbx_file, self.bridge.list_preview_textures(fbx_file, self._adapter.classify_texture), True, False
-            folder = self.bridge.model_cache_folder(entity.native, model)
+            folder, _, _ = self.bridge.texture_context(entity.native, model, model.get("aux_refs") or entity.aux_refs)
             complete, pending = self.bridge.full_textures_state(
                 folder, entity.native.get("revision", ""), self._adapter.preview_material_version(model))
             if not complete and not pending and folder.is_dir() and not self.bridge.texture_error(folder):
@@ -432,7 +432,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
             if entity.sample:
                 source = model["path"]
             else:
-                folder = self.bridge.model_cache_folder(entity.native, model)
+                folder, _, _ = self.bridge.texture_context(entity.native, model, model.get("aux_refs") or entity.aux_refs)
                 if filename is None or not scoped(folder, filename).is_file():
                     self.bridge.ensure_full_textures(entity.native, model, model.get("aux_refs") or entity.aux_refs,
                                                      **self._adapter.preview_options(model))

@@ -168,6 +168,21 @@ def _checked_file(root: Path, rel: Path):
     return _regular(root / rel)
 
 
+def checked_stamps(root: Path, files: list) -> tuple:
+    """命中缓存也逐级拒绝链接。缺失可重建，但不能隐藏其余成员的越界路径。"""
+    root = _root(root)
+    stamps = []
+    for row in files:
+        rel = _relative_path(row["path"])
+        try:
+            info = _checked_file(root, rel)
+        except FileNotFoundError:
+            stamps.append(None)
+        else:
+            stamps.append((info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(stamps)
+
+
 def verify_files(root: Path, files: list) -> None:
     """校验清单中的普通文件。产物目录可含其他批次文件，内核包另做全集检查。"""
     if not isinstance(files, list):

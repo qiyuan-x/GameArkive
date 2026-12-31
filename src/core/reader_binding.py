@@ -4,30 +4,65 @@ from __future__ import annotations
 
 from .catalog import compatible, source_stamps
 from .contracts import read_json, scoped, stamp
-from .reader_protocol import verify_files
+from .reader_protocol import HASH_MISMATCH, ReaderProtocolError, checked_stamps, verify_files
 from games import unity_binding
 
 
 class ReaderBinding:
     _binding = None
+    _sidecar_check = None
+
+    def sidecars_ready(self, native, *, update=False):
+        """状态查询按文件身份和戳缓存摘要检查；显式更新始终复核，坏表不能参与增量。"""
+        try:
+            folder = self.library_catalog_dir(native["library_id"])
+            files = native["sidecars"]
+            stamps = checked_stamps(folder, files)
+            key = (folder, native["revision"], files, stamps)
+            known = self._sidecar_check
+            if not update and known and known[0] == key:
+                return known[1]
+            valid = bool(files) and None not in stamps
+            if valid:
+                try:
+                    verify_files(folder, files)
+                except ReaderProtocolError as exc:
+                    if exc.code != HASH_MISMATCH:
+                        raise
+                    valid = False
+            self._sidecar_check = key, valid
+            if not valid:
+                self._binding = None
+            return valid
+        except (OSError, ValueError, KeyError, TypeError, ReaderProtocolError):
+            if update:
+                raise
+            return False
 
     def _resolve_binding(self, native):
         folder = self.library_catalog_dir(native["library_id"])
         path = folder / "catalog.json"
         try:
-            key = (folder, stamp(path), tuple((row["path"], stamp(scoped(folder, row["path"])))
-                                              for row in native.get("sidecars", ())))
+            sidecars = checked_stamps(folder, native["sidecars"]) if native.get("catalog_schema") == 3 else ()
+            if None in sidecars:
+                raise RuntimeError("STALE_GENERATION: 缺少定位表，请更新游戏库。")
+            key = (folder, stamp(path), sidecars)
         except OSError as exc:
             raise RuntimeError("STALE_GENERATION: 资源清单或定位表已变化。") from exc
         binding = self._binding
         if not binding or binding[0] != key:
             raw = read_json(path)
             if raw.get("catalog_schema") == 3:
-                if raw["engine"] == "unity":
-                    private = unity_binding.read_private(folder, raw)
-                else:
-                    verify_files(folder, raw["sidecars"])
-                    private = None
+                try:
+                    if raw["engine"] == "unity":
+                        private = unity_binding.read_private(folder, raw)
+                    else:
+                        verify_files(folder, raw["sidecars"])
+                        private = None
+                except (OSError, ValueError, ReaderProtocolError):
+                    # 即便时间戳被还原，新发现的摘要错误也必须使状态缓存失效。
+                    self._sidecar_check = None
+                    raise
                 rows = raw["entries"]
             else:
                 rows, private = unity_binding.legacy_binding(raw, native["library_id"])

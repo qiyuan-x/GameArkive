@@ -87,7 +87,7 @@ class PreviewCache:
             "materials": manifest.get("materials", {}),
             "status": status,
             "diagnostics": diagnostics,
-            "degraded": terminal.get("status") in ("degraded", "unresolved"),
+            "degraded": bool(manifest.get("missing_dependencies")) or terminal.get("status") in ("degraded", "unresolved"),
         }
 
     @classmethod
@@ -137,6 +137,12 @@ class PreviewCache:
         game_path, reader_file, profile, private = self.prepare_export(
             catalog, model, clip, aux_refs, operation=operation, folder=folder,
             include_expressions=bool(motion_only and include_expressions))
+        missing = private.pop("_missing_dependencies", [])
+        if missing:
+            identity["missing_dependencies"] = missing
+            folder = self._artifact_dir(identity)
+        if anim_only and not (motion_only and include_expressions):
+            aux_refs = ()
         options = dict(material_version=material_version, texture_slots=texture_slots,
                        material_properties=material_properties, diffuse_slots=diffuse_slots,
                        non_diffuse_patterns=non_diffuse_patterns)
@@ -167,9 +173,6 @@ class PreviewCache:
             key_lock = self._folder_locks.setdefault(inflight_key, threading.Lock())
 
         with key_lock:
-            if force_refresh and not anim_only and folder.exists():
-                self.invalidate_model_cache(catalog, model)
-
             if not force_refresh and store.valid_batch(folder, target_fbx.name, key) and usable(target_fbx):
                 manifest = self.texture_manifest(target_fbx)
                 current = (manifest is not None and "status" in manifest and "diagnostics" in manifest
@@ -215,7 +218,7 @@ class PreviewCache:
                     result = self.daemon.request(game_path, reader_file, profile, payload,
                                                  on_progress=_on_prog, background=background)
                     status = result["status"] if isinstance(result.get("status"), dict) else {}
-                    diagnostics = store.diagnostics(catalog, model, result)
+                    diagnostics = store.diagnostics(catalog, model, result, missing)
                     if requires_base and status.get("binding") != "ok":
                         raise RuntimeError("必需的基础动作未绑定，无法播放。")
                     if not usable(pending):
@@ -230,26 +233,34 @@ class PreviewCache:
                         raise ValueError("材质引用了清单外的贴图。")
                     shape = self.save_shapes(output, result)
                     manifest = pending.with_suffix(".textures.json")
+                    if manifest.exists() or manifest.is_symlink():
+                        raise ValueError("读取器输出与材质清单重名。")
                     write_json(manifest, {
                         "fbx_stamp": stamp(pending), "diffuse_files": diffuse,
                         "status": status, "diagnostics": diagnostics,
                         "revision": catalog.get("revision", ""), "format": fmt,
-                        "anim_only": anim_only,
+                        "anim_only": anim_only, "missing_dependencies": missing,
                         "materials": result.get("materials", {}),
                         "material_version": material_version,
                     })
                     companions = [manifest.name] + ([shape] if shape else [])
-                    # v2 清单已由 EngineReader 校验。旧进程内调用只接受明确列出的贴图。
-                    members = ([row["path"] for row in artifact["files"]] if artifact else
-                               [target_fbx.name, *(name for name in textures if (output / name).is_file())])
-                    store.publish(folder, output, [*members, *companions])
-                    store.register(folder, identity, target_fbx.name, key, operation, textures=textures,
-                                   companions=companions, artifact=artifact)
+                    batches = [store.batch(output, target_fbx.name, key, operation, textures=textures,
+                                           companions=companions, shared=[shape] if shape else [], artifact=artifact)]
                     if (not anim_only and status.get("material") in ("none", "unresolved")
                             and diagnostics.get("materials") == 0):
-                        self._save_terminal(folder, catalog, model, options, result, [], aux_refs=aux_refs)
-                if all_textures and not anim_only:
-                    self.ensure_full_textures(catalog, model, aux_refs, **options)
+                        batches.append(self._stage_terminal(output, catalog, model, options, result, [],
+                                                            aux_refs=aux_refs, missing=missing))
+                    elif all_textures and not anim_only and (force_refresh or not self._current_textures(
+                            folder, catalog, options, aux_refs)):
+                        # 同步要求完整贴图时，模型和补图都成功后才替换旧批次。
+                        destination, request, absent = self.texture_context(catalog, model, aux_refs)
+                        if destination != folder:
+                            raise RuntimeError("STALE_SOURCE: 读取模型期间依赖发生变化。")
+                        full = output / "full"
+                        full.mkdir()
+                        batches.append(self._decode_textures(full, catalog, model, options, aux_refs, request, absent))
+                    discard = (".full_textures",) if force_refresh and not anim_only else ()
+                    store.publish(folder, identity, *batches, discard=discard)
             finally:
                 if not background:
                     self.preview_progress = {"active": False, "stage": "加载模型…", "pct": 70}
@@ -277,9 +288,8 @@ class PreviewCache:
                 raise RuntimeError("2D 图片解码失败。")
             if cache:
                 artifact = result.get("artifact")
-                members = [row["path"] for row in artifact["files"]] if artifact else [out_png.name]
-                store.publish(folder, Path(tmp), members)
-                store.register(folder, identity, out_png.name, key, "image", artifact=artifact)
+                batch = store.batch(Path(tmp), out_png.name, key, "image", artifact=artifact)
+                store.publish(folder, identity, batch)
             else:
                 pending.replace(out_png)
         return out_png

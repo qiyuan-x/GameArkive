@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import stat
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Lock
-from uuid import uuid4
 
 from .catalog import digest, file_record as _file_record
 from .contracts import read_json, write_json
 from .fs_utils import _linked, is_reparse
-from .reader_protocol import ReaderProtocolError, verify_files
+from .reader_protocol import ReaderProtocolError, checked_stamps, verify_files
 
 
 PREVIEW_CACHE_SCHEMA = "v5"
@@ -33,23 +34,27 @@ def abi(catalog, *names):
     return {name: versions.get(name) for name in names}
 
 
-def diagnostics(catalog, model, result):
+def diagnostics(catalog, model, result, missing=()):
     values = result.get("diagnostics")
     if not isinstance(values, dict):
-        return {}
+        values = {}
     if "entry_ref" in model and values.get("stale_index_sources"):
         refs = [digest((catalog["library_id"], source)) for source in values["stale_index_sources"]]
-        return {**values, "stale_index_sources": refs}
+        values = {**values, "stale_index_sources": refs}
+    if missing:
+        refs = sorted(set(values.get("stale_index_sources", ())).union(missing))
+        values = {**values, "stale_index_sources": refs, "missing_sources": values.get("missing_sources", 0) + len(missing)}
     return values
 
 
-def owner(catalog, row, kind="model"):
+def owner(catalog, row, kind="model", *, missing=()):
     image = kind == "image"
     formats = catalog.get("supported_formats", {}).get(kind) or ["png" if image else "fbx"]
     revision = catalog.get("revision") or catalog.get("id")
     if not revision:
         revision = digest([str(catalog["root"]), catalog.get("files", {}), dependency(row)])
     return {
+        **({"missing_dependencies": missing} if missing else {}),
         "schema": PREVIEW_CACHE_SCHEMA, "library_id": catalog["library_id"], "engine": catalog.get("engine", ""),
         "profile": catalog.get("profile", ""), "kind": kind, "format": formats[0],
         "entry_ref": reference(row), "content_stamp": row.get("content_stamp", ""),
@@ -67,6 +72,11 @@ def file_record(path: Path) -> dict:
 
 
 def manifest(folder: Path) -> dict:
+    with _publish:
+        return _manifest(folder)
+
+
+def _manifest(folder: Path) -> dict:
     try:
         path = folder / MANIFEST
         if is_reparse(folder) or is_reparse(path) or path.stat().st_nlink != 1:
@@ -96,58 +106,88 @@ def valid_batch(folder: Path, name: str, key=None) -> bool:
         return False
 
 
-def publish(folder, output, names):
-    """输出已在独立目录验证。目的端只准新增，或替换清单明确拥有的普通文件。"""
-    data = manifest(folder)
-    known = {row["path"] for group in data.get("artifacts", {}).values() for row in group["files"]}
-    if not data and (folder / MANIFEST).exists():
-        raise ValueError("缓存清单损坏，保留原目录。")
-    replacements = []
-    for name in dict.fromkeys(names):
-        if Path(name).name != name or name in ("", ".", "..", MANIFEST):
-            raise ValueError("产物清单包含非法成员。")
-        path = folder / name
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            if name not in known or _linked(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError("缓存目录存在未声明的同名文件，已保留原文件。")
-        replacements.append((output / name, path))
-    for source, target in replacements:
-        source.replace(target)
-
-
-def register(folder, identity, name, key, role, *, textures=(), companions=(), artifact=None):
-    """Reader 已校验过原始输出；登记最终文件名及宿主生成的伴随文件。"""
-    files = []
-    for row in (artifact or {}).get("files", ()):
-        if row["path"] == artifact.get("main") and role != "textures":
-            row = {**row, "path": name}
-        files.append(row)
-    # 兼容没有 v2 帧的进程内调用方，只接受显式返回的成员。
+def batch(output, name, key, role, *, textures=(), companions=(), shared=(), artifact=None):
+    """在独立输出目录准备一个完整批次，不从正式目录补齐缺件。"""
     if any(Path(item).name != item or item in ("", ".", "..", MANIFEST)
            for item in (name, *companions, *textures)):
         raise ValueError("产物清单包含非法成员。")
+    files = list(artifact["files"]) if artifact else []
     if not artifact:
-        files.extend(file_record(folder / item) for item in textures)
+        files.extend(file_record(output / item) for item in textures)
     declared = {row["path"] for row in files}
+    if artifact and role != "textures" and (artifact["main"] != name or name not in declared):
+        raise ValueError("读取器未声明指定主文件。")
+    if (not set(textures) <= declared or declared.intersection(companions)
+            or name in textures or any(t.casefold() == ".full_textures" for t in textures)):
+        raise ValueError("产物清单与伴随文件不符。")
     for item in (name, *companions):
         if item not in declared:
-            files.append(file_record(folder / item))
-    if any(Path(row["path"]).name != row["path"] or row["path"] == MANIFEST for row in files):
+            files.append(file_record(output / item))
+    if any(Path(row["path"]).name != row["path"] or row["path"].casefold() == MANIFEST for row in files):
         raise ValueError("产物清单包含非法成员。")
-    with _publish:
-        groups = manifest(folder).get("artifacts", {})
-        groups[name] = dict(key=key, role=role, textures=list(textures), files=files)
-        pending = folder / f"{uuid4().hex}.pending"
-        try:
-            record = dict(identity, artifacts=groups)
-            write_json(pending, dict(record, checksum=digest(record)))
-            pending.replace(folder / MANIFEST)
-        finally:
-            pending.unlink(missing_ok=True)
+    verify_files(output, files)
+    return output, name, dict(key=key, role=role, textures=list(textures), shared=list(shared), files=files)
+
+
+def publish(folder, identity, *batches, discard=()):
+    """只在目标检查、替换与最后登记清单时串行，失败逆序恢复。"""
+    if digest(identity) != folder.name:
+        raise ValueError("缓存归属不一致。")
+    sources, incoming = {}, {}
+    with tempfile.TemporaryDirectory(dir=folder) as tmp, _publish:
+        backup = Path(tmp)
+        groups = _manifest(folder).get("artifacts", {})
+        known = {row["path"]: row for group in groups.values() for row in group["files"]}
+        for name in discard:
+            groups.pop(name, None)
+        for output, name, new in batches:
+            # 只有同类贴图或显式共享的伴随文件允许跨批次重名。
+            records = {row["path"]: row for row in new["files"]}
+            for other, group in groups.items():
+                if name == other:
+                    continue
+                overlap = records.keys() & {row["path"] for row in group["files"]}
+                for field in ("textures", "shared"):
+                    overlap -= set(group.get(field, ())) & set(new[field])
+                if overlap:
+                    raise ValueError("产物与其他批次的独占文件重名。")
+            groups[name] = new
+            incoming.update(records)
+            sources.update({item: output / item for item in records})
+        # 同一模型的材质、动作批次可共享贴图和表情表。共享成员只有一份实际内容。
+        for group in groups.values():
+            group["files"] = [incoming.get(row["path"], row) for row in group["files"]]
+        keep = {row["path"] for group in groups.values() for row in group["files"]}
+        retired = known.keys() - keep
+        names = [*incoming, *sorted(retired), MANIFEST]
+        if (len({name.casefold() for name in names}) != len(names)
+                or any(Path(name).name != name for name in names)):
+            raise ValueError("产物清单包含重复或非法成员。")
+        stamps = checked_stamps(folder, [{"path": name} for name in names])
+        for name, info in zip(names, stamps):
+            if info is None:
+                continue
+            if not known or (name != MANIFEST and name not in known):
+                raise ValueError("缓存目录存在未声明的同名文件，已保留原文件。")
+            if name in retired:
+                verify_files(folder, [known[name]])
+
+        record = dict(identity, artifacts=groups)
+        pending = backup / "manifest.pending"
+        write_json(pending, dict(record, checksum=digest(record)))
+        with ExitStack() as rollback:
+            for i, (name, info) in enumerate(zip(names, stamps)):
+                target = folder / name
+                if info is not None:
+                    saved = backup / str(i)
+                    target.replace(saved)
+                    rollback.callback(saved.replace, target)
+                if name not in retired:
+                    source = pending if name == MANIFEST else sources[name]
+                    source.replace(target)
+                    if info is None:
+                        rollback.callback(target.unlink, missing_ok=True)
+            rollback.pop_all()
 
 
 def owned_files(folder, data, *, verify=False):

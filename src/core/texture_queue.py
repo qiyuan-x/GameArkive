@@ -49,12 +49,12 @@ class TextureQueue:
             return {}
 
     @staticmethod
-    def _save_terminal(folder, catalog, model, options, result, files, artifact=None, aux_refs=()) -> None:
+    def _stage_terminal(output, catalog, model, options, result, files, artifact=None, aux_refs=(), missing=()):
         revision = catalog.get("revision", "")
         version = options.get("material_version", 0)
         status = result["status"] if isinstance(result.get("status"), dict) else {}
-        counts = store.diagnostics(catalog, model, result)
-        if (counts.get("unresolved_refs") or counts.get("dependency_truncated")
+        counts = store.diagnostics(catalog, model, result, missing)
+        if (missing or counts.get("unresolved_refs") or counts.get("dependency_truncated")
                 or status.get("material") in ("partial", "unresolved")):
             state = "unresolved"
         elif (not files or not counts.get("materials") or status.get("material") != "ok"
@@ -62,22 +62,31 @@ class TextureQueue:
             state = "degraded"
         else:
             state = "complete"
-        with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            temp = Path(tmp) / ".full_textures"
-            write_json(temp, {"status": state, "revision": revision, "material_version": version,
-                              "files": files, "extraction": status, "diagnostics": counts})
-            store.publish(folder, Path(tmp), [temp.name])
-            store.register(folder, store.owner(catalog, model), ".full_textures", store.digest([options, aux_refs]),
-                           "textures", textures=files, artifact=artifact)
+        temp = output / ".full_textures"
+        if temp.exists() or temp.is_symlink():
+            raise ValueError("读取器输出与贴图终态重名。")
+        write_json(temp, {"status": state, "revision": revision, "material_version": version,
+                          "files": files, "extraction": status, "diagnostics": counts})
+        return store.batch(output, temp.name, store.digest([options, aux_refs]), "textures",
+                           textures=files, artifact=artifact)
+
+    def texture_context(self, catalog, model, aux_refs):
+        # 热命中和真正开始后台任务时均检查依赖；缺件降级不能复用或覆盖完整批次。
+        folder = self.model_cache_folder(catalog, model)
+        request = self.prepare_export(catalog, model, aux_refs=aux_refs, operation="textures", folder=folder)
+        missing = request[3].pop("_missing_dependencies", [])
+        if missing:
+            folder = self._artifact_dir(store.owner(catalog, model, missing=missing))
+        return folder, request, missing
 
     def _current_textures(self, folder, catalog, options, aux_refs):
         return self.texture_terminal(folder, catalog.get("revision", ""), options.get("material_version", 0),
                                      store.digest([options, aux_refs]))
 
     def ensure_full_textures(self, catalog: dict, model: dict, aux_refs: tuple = (), **options) -> None:
-        folder = self.model_cache_folder(catalog, model)
+        folder, _, _ = self.texture_context(catalog, model, aux_refs)
         key = str(folder.resolve())
-        self.enqueue_full_textures(catalog, model, aux_refs, **options)
+        self._enqueue_textures(folder, catalog, model, aux_refs, options)
         with self._tex_cond:
             # 导出当前模型优先于其他尚未开始的后台补图。
             for job in self._tex_queue:
@@ -100,7 +109,10 @@ class TextureQueue:
         """完整和降级终态都不重复入队；解码或写盘失败不写终态。"""
         if not catalog or not model:
             return False
-        folder = self.model_cache_folder(catalog, model)
+        folder, _, _ = self.texture_context(catalog, model, aux_refs)
+        return self._enqueue_textures(folder, catalog, model, aux_refs, options)
+
+    def _enqueue_textures(self, folder, catalog, model, aux_refs, options):
         if self._current_textures(folder, catalog, options, aux_refs):
             return False
         key = str(folder.resolve())
@@ -141,37 +153,35 @@ class TextureQueue:
                     self._tex_cond.notify_all()
 
     def _run_full_textures_job(self, catalog: dict, model: dict, aux_refs: tuple, options: dict) -> None:
-        folder = self.model_cache_folder(catalog, model)
+        folder, request, missing = self.texture_context(catalog, model, aux_refs)
         if self._current_textures(folder, catalog, options, aux_refs):
             return
-        game_path, reader_file, profile, private = self.prepare_export(
-            catalog, model, aux_refs=aux_refs, operation="textures", folder=folder)
-        if ".full_textures" in store.manifest(folder).get("artifacts", {}):
-            (folder / ".full_textures").unlink(missing_ok=True)
         folder.mkdir(parents=True, exist_ok=True)
-        formats = catalog.get("supported_formats", {}).get("textures") or ["png"]
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            res = self.daemon.request(
-                game_path, reader_file, profile,
-                {
-                    **options, **private, "format": formats[0],
-                    "cmd": "export_textures_only", "entry_ref": store.reference(model),
-                    "output_dir": tmp, "low_priority": True,
-                },
-                background=True,
-            )
-            failed = int(res.get("failed", 0))
-            if failed and not store.diagnostics(catalog, model, res).get("unresolved_refs"):
-                raise RuntimeError(f"{failed} 张贴图未能解码。")
-            files = res.get("files")
-            if "artifact" in res:
-                files = [row["path"] for row in res["artifact"]["files"]]
-            if files is None:
-                raise RuntimeError("读取器未声明贴图产物。")
-            output = Path(tmp)
-            members = [name for name in files if scoped(output, name).is_file()]
-            store.publish(folder, output, members)
-            written = [name for name in files if scoped(folder, name).is_file()]
-            if len(written) + failed < max(len(files), int(res.get("total", 0))):
-                raise RuntimeError("部分贴图未写入缓存。")
-            self._save_terminal(folder, catalog, model, options, res, written, res.get("artifact"), aux_refs)
+            batch = self._decode_textures(Path(tmp), catalog, model, options, aux_refs, request, missing)
+            store.publish(folder, store.owner(catalog, model, missing=missing), batch)
+
+    def _decode_textures(self, output, catalog, model, options, aux_refs, request, missing):
+        game_path, reader_file, profile, private = request
+        formats = catalog.get("supported_formats", {}).get("textures") or ["png"]
+        res = self.daemon.request(
+            game_path, reader_file, profile,
+            {
+                **options, **private, "format": formats[0],
+                "cmd": "export_textures_only", "entry_ref": store.reference(model),
+                "output_dir": str(output), "low_priority": True,
+            },
+            background=True,
+        )
+        failed = int(res.get("failed", 0))
+        if failed and not store.diagnostics(catalog, model, res).get("unresolved_refs"):
+            raise RuntimeError(f"{failed} 张贴图未能解码。")
+        files = res.get("files")
+        if "artifact" in res:
+            files = [row["path"] for row in res["artifact"]["files"]]
+        if files is None:
+            raise RuntimeError("读取器未声明贴图产物。")
+        if len(files) + failed != int(res.get("total", len(files) + failed)):
+            raise RuntimeError("部分贴图未写入缓存。")
+        return self._stage_terminal(output, catalog, model, options, res, files, res.get("artifact"),
+                                     aux_refs, missing)
