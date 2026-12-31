@@ -416,6 +416,45 @@ export function resetStudioCache() {
   }
 }
 
+export async function refreshStudioKernel(previous) {
+  closeLightbox();
+  if (state.view !== 'studio') return;
+  const version = ++state.revision;
+  stopTexFillPoll();
+  thumbContext = null;
+  if (!viewer?.model || !state.loadedModelId) return leaveStudio();
+  thumbRefresher.pause();
+  if (state.showcaseMode) leaveShowcase();
+  state.changing = false;
+  state.textures = [];
+  drawTextures();
+  const current = state.config.kernel;
+  const sameModel = ['model', 'material', 'texture', 'motion'].every(
+    key => previous?.reader_abi?.[key] === current.reader_abi?.[key]);
+  if (!current.ready || !current.compatible || !sameModel || state.loadedModelId !== state.model.id) {
+    // 保留最后一帧；下一次预览必须连同骨架重新加载。
+    state.loadedModelId = null;
+    state.loadedEntityId = null;
+    syncShowcaseControls();
+    setStageStatus('static', current.compatible ? '内核已切换，请重新选择预览。' : '当前库需要更新扫描。');
+    return;
+  }
+  // 同 ABI 不重建场景或修改图层。仅重签当下模型的预览、补图和封面上下文。
+  try {
+    const result = await api('preview', state.entity.id, state.model.id, state.shownActionId);
+    if (version !== state.revision) return;
+    thumbContext = result.thumb_context;
+    state.textures = result.textures || [];
+    degradedModel = degradedPreview(result);
+    setStageStatus(state.shownActionId ? 'motion' : 'static');
+    drawTextures();
+    if (result.textures_pending) scheduleTexFillPoll(state.entity.id, state.model.id);
+    await viewer.updateMaterialMaps?.(state.textures);
+  } catch (err) {
+    if (version === state.revision) notice(errorText(err), { error: true });
+  }
+}
+
 function updateStudioMetaLine() {
   const detail = state.entity;
   if (!detail) return;

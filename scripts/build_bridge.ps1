@@ -1,13 +1,18 @@
 ﻿[CmdletBinding()]
 param(
     [string]$ReaderZip = '',
-    [string]$PackageStage = ''
+    [string]$PackageStage = '',
+    [string]$KernelVersion = '',
+    [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 
 $version = (Get-Content -LiteralPath (Join-Path $root 'src\core\VERSION') -Raw).Trim()
+if ($KernelVersion) { $version = $KernelVersion }
+if ($version -notmatch '^(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}$' -or
+    ($version.Split('.') | Where-Object { [int]$_ -gt 65534 })) { throw 'Invalid kernel version.' }
 $deps = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'dependencies.json') -Raw | ConvertFrom-Json
 
 function Assert-LocalDirectory([string]$Path, [switch]$CheckChildren) {
@@ -31,6 +36,7 @@ function Get-Dependency($Spec, [string]$LocalFile) {
         $archive = Join-Path $cache ([IO.Path]::GetFileName($Spec.url))
     }
     if (-not $LocalFile -and -not (Test-Path -LiteralPath $archive)) {
+        if ($Offline) { throw "Offline build needs a local dependency: $archive" }
         Write-Host "正在准备构建依赖: $($Spec.url)"
         $part = "$archive.part"
         $ProgressPreference = 'SilentlyContinue'
@@ -58,7 +64,13 @@ if ($PackageStage) {
     $output = $PackageStage
 } else {
     Assert-LocalDirectory (Join-Path $root 'build') -CheckChildren
-    & (Join-Path $PSScriptRoot 'clean.ps1')
+    # 只清理本次使用的缓存，不停止其他窗口，也不删除并行的隔离构建。
+    $cache = Join-Path $root 'build\dotnet-cache'
+    Assert-LocalDirectory $cache -CheckChildren
+    if (Test-Path -LiteralPath $cache) {
+        if ((Resolve-Path -LiteralPath $cache).Path -ne $cache) { throw "缓存路径异常: $cache" }
+        Remove-Item -LiteralPath $cache -Recurse -Force
+    }
     $output = $root
 }
 
@@ -81,6 +93,9 @@ Assert-LocalDirectory $readerDir -CheckChildren
 if (Test-Path -LiteralPath $readerDir) {
     $resolved = (Resolve-Path -LiteralPath $readerDir).Path
     if ($resolved -ne (Join-Path $root 'readers\AnimeStudio')) { throw "读取器路径异常: $resolved" }
+    if (Get-Process -Name 'GameArkive.Bridge' -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and $_.Path.StartsWith($resolved + '\', [StringComparison]::OrdinalIgnoreCase)
+    }) { throw '开发版读取器正在运行，请关闭后再构建。' }
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }
 New-Item -ItemType Directory -Path $upstream -Force | Out-Null
@@ -133,7 +148,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw '读取器写入策略应用失败。' }
 
     # 开发版和便携版使用同一份运行文件白名单；只对应用策略后的最终字节计算摘要。
-    python -B (Join-Path $PSScriptRoot 'build_portable.py') --assemble-reader $upstream $readerDir
+    python -B (Join-Path $PSScriptRoot 'build_portable.py') --assemble-reader $upstream $readerDir --kernel-version $version
     if ($LASTEXITCODE -ne 0) { throw '读取器清单生成或验证失败。' }
 }
 finally {

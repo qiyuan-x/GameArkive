@@ -131,7 +131,10 @@ class IndexStore(SearchService, ThumbStore):
             return {**native, "reader_abi": info["reader_abi"], "supported_formats": info["supported_formats"]}
         if not compatible(native, info):
             return {**native, "needs_rescan": True}
-        return {**native, "reader_abi": info["reader_abi"], "supported_formats": info["supported_formats"]}
+        # needs_rescan 是针对当前内核的判断；切回兼容版本后不能沿用上一代的结论。
+        current = {**native, "reader_abi": info["reader_abi"], "supported_formats": info["supported_formats"]}
+        current.pop("needs_rescan", None)
+        return current
 
     @staticmethod
     def _catalog_matches(active: dict, catalog: dict) -> bool:

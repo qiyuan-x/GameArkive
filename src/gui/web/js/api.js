@@ -1,5 +1,7 @@
 /** pywebview 接口封装与通用 DOM/提示工具。 */
 
+import { state } from './state.js';
+
 export const $ = id => document.getElementById(id);
 
 export function modalOpen() {
@@ -26,8 +28,21 @@ export function btn(label, onClick, className = '') {
   return node;
 }
 
+const kernelTasks = new Set([
+  'switch_library', 'remove_library', 'section_items', 'search_indexed', 'overview_sections', 'entity_detail',
+  'preview', 'preview_animation', 'preview_companion_idle', 'model_textures', 'preview_media', 'save_thumb',
+  'invalidate_thumb', 'invalidate_section_thumbs', 'export_fbx', 'export_textures', 'export_media',
+  'sync_directory', 'prune_stale_cache', 'clear_cache',
+]);
+
 export function api(method, ...args) {
-  return window.pywebview.api[method](...args);
+  const generation = state.config?.kernel?.generation;
+  const call = window.pywebview.api[method];
+  if (generation == null || !kernelTasks.has(method)) return call(...args);
+  return call({ kernel_generation: generation }, ...args).then(result => {
+    if (generation !== state.config?.kernel?.generation) throw new Error('提取内核已切换，请重试。');
+    return result;
+  });
 }
 
 export function errorText(err) {

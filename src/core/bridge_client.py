@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
 import threading
 from collections import deque
 from copy import deepcopy
@@ -20,7 +21,11 @@ from .bridge_daemon import BridgeDaemon, _BRIDGE_JOB
 from .contracts import IMAGE_EXT, read_json, scoped, stable_id, stamp, write_json
 from .engine_reader import EngineReader
 from .fs_utils import _linked, is_reparse
+from .kernel_files import local_folder, reader_env
+from .kernel_gate import KernelGate, kernel_task
 from .kernel_registry import KernelHandle, KernelRegistry
+from .reader_protocol import READER_UNAVAILABLE, ReaderProtocolError
+from .unity_selftest import selftest_unity
 from .preview_cache import PREVIEW_CACHE_SCHEMA, TEXTURE_LABELS, PreviewCache
 from .scan_runner import MESH_SCHEMA, PHASE_RE, PROGRESS_RE, SCAN_SCHEMA, ScanRunner, _recent_rate
 from .texture_queue import TextureQueue
@@ -58,9 +63,11 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue, ReaderBinding):
         self.thumbs = self._storage_path("data/thumbs_sample")
         resources = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else self.home
         self.registry = KernelRegistry(resources, reader_dir=reader_dir, data_dir=self.data)
+        self.gate = KernelGate()
         self._engine = None if reader_dir is not None else "unity"
         self._cap_lock = threading.Lock()
         self._cap_key = self._capabilities = None
+        self._published = (None, 0)
         self.view_reader = None
         # 仅保留旧工具查询路径的属性；启动始终使用注册表认证后的入口。
         self.reader_dir = self.registry.reader_dir or resources / "readers" / "AnimeStudio"
@@ -85,7 +92,14 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue, ReaderBinding):
         self._tex_active_key: str | None = None
         self._tex_errors: dict[str, str] = {}
         self._tex_stop = False
+        self._tex_paused = False
         self._tex_worker: threading.Thread | None = None
+        try:
+            caps = self.registry.start(self._check_kernel)
+        except Exception:
+            self.close()
+            raise
+        self._adopt_kernel(self.registry.active, caps)
 
     def _safe_lib_id(self, library_id: str) -> str:
         clean = str(library_id or "").strip()
@@ -112,12 +126,14 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue, ReaderBinding):
     def library_thumbs_dir(self, library_id: str) -> Path:
         return self._storage_path(Path("data/libraries") / self._safe_lib_id(library_id) / "thumbs")
 
+    @kernel_task
     def reader_metadata(self):
         # 仅供读模型使用；启动和每次显式扫描仍须经注册表认证。
         self.view_reader = reader_info(self.kernel_handle().manifest)
         return self.view_reader
 
     def close(self) -> None:
+        self.gate.close()
         with self._proc_lock:
             self._closed = True
         self.cancel()
@@ -129,10 +145,45 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue, ReaderBinding):
         self.daemon.shutdown()
         if self._tex_worker:
             self._tex_worker.join(timeout=3)
+        self.gate.when_idle(self.registry.close)
+
+    def _check_kernel(self, handle):
+        temp = local_folder(self.data / "temp")
+        with tempfile.TemporaryDirectory(dir=temp, prefix="health-") as work:
+            cwd = Path(work)
+            return selftest_unity(handle, cwd=cwd, env=self.reader_environment(cwd))
+
+    def _adopt_kernel(self, handle, caps):
+        self._cap_key = (handle.root, handle.manifest_sha256) if handle else None
+        self._capabilities = caps
+        self.view_reader = reader_info(handle.manifest) if handle else None
+        self._published = (handle, self.registry.generation)
+
+    def switch_kernel(self, path, expected_sha256, drain):
+        try:
+            self.registry.switch(path, expected_sha256, drain=drain, stop=self.daemon.reset,
+                                 check=self._check_kernel, adopt=self._adopt_kernel)
+        except OSError as exc:
+            raise ReaderProtocolError(READER_UNAVAILABLE, "内核文件不可用，请检查磁盘空间、占用和访问权限。") from exc
+        return self.kernel_status()
 
     def kernel_handle(self) -> KernelHandle:
-        return self.registry.resolve(self._engine)
+        try:
+            return self.registry.resolve(self._engine)
+        except ReaderProtocolError:
+            if self.registry.active is not None:
+                self._cap_key = None
+                self.registry.message = "当前内核未通过校验，请恢复内置版或检查安装文件。"
+            raise
 
+    def kernel_status(self):
+        # 排空期间配置仍可读，不能把尚未通过提交后自检的候选展示为活动版。
+        handle, generation = self._published
+        return {"version": handle.kernel_version if handle else "", "builtin": not handle or handle.source == "bundled",
+                "generation": generation, "message": self.registry.message,
+                "ready": bool(handle and self._cap_key == (handle.root, handle.manifest_sha256)) and not self._closed}
+
+    @kernel_task
     def capabilities(self) -> dict:
         with self._cap_lock:
             handle = self.kernel_handle()
@@ -164,20 +215,15 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue, ReaderBinding):
             raise ValueError("不能直接读取预下载碎片，请选择已合并的完整资源快照或游戏安装目录。")
         return game_path
 
-    def reader_environment(self) -> dict[str, str]:
+    def reader_environment(self, temp: Path | None = None) -> dict[str, str]:
         bundled_runtime = (self.runtime / "host" / "fxr").is_dir()
         if getattr(sys, "frozen", False) and not bundled_runtime:
             raise RuntimeError("内置运行时缺失，请重新解压完整的 GameArkive 发布包。")
-        temp_dir = self._storage_path("data/temp")
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        env["TEMP"] = env["TMP"] = str(temp_dir)
-        env["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = env["DOTNET_CLI_HOME"] = str(temp_dir)
-        if bundled_runtime:
-            env["DOTNET_ROOT"] = env["DOTNET_ROOT_X64"] = str(self.runtime)
-            env["DOTNET_ROLL_FORWARD"] = "Major"
-
-        return env
+        temp_dir = temp or self._storage_path("data/temp")
+        local_folder(temp_dir)
+        if self.registry._allow_python:  # 显式的开发测试 Reader 允许夹具故障注入。
+            return dict(os.environ, TEMP=str(temp_dir), TMP=str(temp_dir))
+        return reader_env(temp_dir, self.runtime if bundled_runtime else None)
 
     def cache_bytes(self) -> int:
         return sum(_dir_bytes(folder) for folder in self._cache_folders())

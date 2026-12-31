@@ -35,6 +35,9 @@
 .library-dialog .row-line, .library-dialog .lib-row, .library-dialog .row-actions { flex-wrap: wrap; }
 .library-dialog .row-text, .library-dialog .lib-row-info { flex: 1 1 210px; }
 .library-dialog details .row-line { border: 0; }
+.library-dialog .kernel-row { padding: 0; border: 0; }
+#kernel-version { overflow-wrap: anywhere; }
+#kernel-digest { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; }
 #library-status { overflow-wrap: anywhere; }
 .load-more { display: block; margin: 16px auto; }
 

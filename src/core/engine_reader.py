@@ -8,14 +8,15 @@ import shutil
 import subprocess
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Callable
 
+from .kernel_files import pin_payload
 from .kernel_registry import KernelHandle
 from .reader_protocol import (
     BUSY, CANCELLED, INVALID_REQUEST, INVALID_RESPONSE, PROTOCOL_VERSION, READER_EXIT, RUNTIME_MISSING,
-    STALE_GENERATION, TIMEOUT, ReaderProtocolError, encode_request, read_response, verify_files,
+    STALE_GENERATION, TIMEOUT, UNTRUSTED, ReaderProtocolError, encode_request, read_response, verify_files,
 )
 
 
@@ -153,8 +154,10 @@ class EngineReader:
         self._env = env
         self._cwd = cwd
         self._proc = self._log_thread = None
+        self._payload = ExitStack()
         self._session = self._generation = None
         self._formats = {}
+        self.last_capabilities = None
         self._next_id = 0
         self._cond = threading.Condition()
         self._busy = self._shutdown = self._cancelled = False
@@ -225,7 +228,10 @@ class EngineReader:
         handle = self._handle() if callable(self._handle) else self._handle
         env = self._env() if callable(self._env) else self._env
         command = _command(handle.entry_path, env if env is not None else os.environ)
-        handle.verify()
+        try:
+            self._payload.enter_context(pin_payload(handle))
+        except OSError as exc:
+            raise ReaderProtocolError(UNTRUSTED, "无法锁定读取器文件，请检查安装目录。") from exc
         with self._cond:
             self._check_open()
             try:
@@ -243,6 +249,7 @@ class EngineReader:
             {"op": "capabilities", "protocol_version": PROTOCOL_VERSION}, timeout=self.STARTUP_TIMEOUT, final=final,
         )
         handle.manifest.validate_capabilities(capabilities)
+        self.last_capabilities = capabilities
         self._formats = handle.manifest.supported_formats
         return capabilities
 
@@ -288,6 +295,9 @@ class EngineReader:
 
     def capabilities(self) -> dict:
         return self._short()
+
+    def selftest(self, **fields) -> dict:
+        return self._short(dict(fields, op="selftest"), timeout=self.STARTUP_TIMEOUT)
 
     def probe(self, source, profile_hint=None) -> dict:
         return self._short(dict(op="probe", source=str(source), profile_hint=profile_hint))
@@ -378,6 +388,12 @@ class EngineReader:
             return self._send_locked({"op": "quit"})
 
     def _dispose(self):
+        try:
+            self._stop_process()
+        finally:
+            self._payload.close()
+
+    def _stop_process(self):
         proc, self._proc = self._proc, None
         self._session = self._generation = None
         if not proc:

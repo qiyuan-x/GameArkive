@@ -258,6 +258,32 @@
           <div id="library-status" class="status-box" role="status" hidden></div>
         </section>
 
+        <section class="modal-section divider-top" aria-labelledby="kernel-title">
+          <div class="modal-section row-line kernel-row">
+            <div class="row-text">
+              <strong id="kernel-title">提取内核</strong>
+              <span class="muted" id="kernel-version"></span>
+            </div>
+            <div class="row-actions">
+              <button id="restore-kernel" type="button" class="btn small ghost">恢复内置</button>
+              <button id="import-kernel" type="button" class="btn small" aria-controls="kernel-form" aria-expanded="false">离线导入</button>
+            </div>
+          </div>
+          <div id="kernel-form" class="modal-section" hidden>
+            <div class="field-row">
+              <input id="kernel-path" aria-label="内核包路径" placeholder="选择或粘贴 ZIP 文件或内核目录路径" autocomplete="off" spellcheck="false">
+              <button id="choose-kernel-zip" type="button" class="btn small">选 ZIP</button>
+              <button id="choose-kernel-dir" type="button" class="btn small">选目录</button>
+            </div>
+            <label for="kernel-digest" class="muted">仅导入官方内核。请从独立可信渠道获取 ZIP 文件或目录内 kernel.json 的 SHA-256。</label>
+            <div class="field-row">
+              <input id="kernel-digest" placeholder="粘贴 64 位 SHA-256" autocomplete="off" spellcheck="false">
+              <button id="enable-kernel" type="button" class="btn small primary">验证并启用</button>
+            </div>
+          </div>
+          <div id="kernel-status" class="status-box" role="status" hidden></div>
+        </section>
+
         <section class="modal-section row-line">
           <div class="row-text">
             <strong>默认导出目录</strong>

@@ -171,6 +171,12 @@ export function resetLibraryBrowser() {
   $('browser-content').replaceChildren();
 }
 
+export function refreshKernelCards() {
+  resetLibraryBrowser();
+  const query = $('global-search').value.trim();
+  return query ? runGlobalSearch(query, searchEpoch) : loadCurrentSection();
+}
+
 /** 仅原地更新单张卡片的封面 DOM，保持滚动位置与列表节点不变。 */
 export function patchCardThumbDom(entityId, itemPatch, status = 'idle') {
   const cards = document.querySelectorAll(`.role-card[data-entity-id="${CSS.escape(entityId)}"]`);

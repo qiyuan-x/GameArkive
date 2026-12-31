@@ -7,6 +7,7 @@ from pathlib import Path
 from games import get_adapter, resolve_adapter_for_directory
 from . import __version__
 from .bridge_client import SCAN_SCHEMA
+from .catalog import CATALOG_SCHEMA
 from .contracts import read_json, stable_id, write_json
 from .thumb_store import THUMB_SCHEMA_VERSION
 
@@ -105,8 +106,24 @@ class ConfigStore:
         finally:
             temp.unlink(missing_ok=True)
 
+    def kernel_status(self) -> dict:
+        with self._lock:
+            if self._switch_status:
+                return {**self._switch_status, "reader_abi": dict(self._switch_status["reader_abi"])}
+            catalog = self._catalog
+            compatible = not catalog or (
+                catalog.get("catalog_schema") == CATALOG_SCHEMA and catalog.get("scan_schema") == SCAN_SCHEMA
+                and not catalog.get("needs_rescan") and self.bridge.sidecars_ready(catalog))
+            return {
+                **self.bridge.kernel_status(),
+                "reader_abi": dict((self.bridge.view_reader or {}).get("reader_abi", {})),
+                "compatible": compatible,
+                "needs_rescan": not compatible or bool(catalog and catalog.get("incomplete")),
+            }
+
     def configuration(self) -> dict:
         with self._lock:
+            kernel = self.kernel_status()
             active = self._active_lib()
             has_active = active is not None and bool(active.get("path"))
             sections = [s.to_dict() for s in self._adapter.sections()] if has_active or self.fixture_sample else []
@@ -115,10 +132,8 @@ class ConfigStore:
             return {
                 "settings_error": self._settings_error,
                 "app_version": __version__,
-                "needs_rescan": bool(self._catalog and (self._catalog.get("needs_rescan") or self._catalog.get("incomplete")
-                                      or self._catalog.get("catalog_schema") != 3
-                                      or self._catalog.get("scan_schema") != SCAN_SCHEMA
-                                      or not self.bridge.sidecars_ready(self._catalog))),
+                "needs_rescan": kernel["needs_rescan"],
+                "kernel": kernel,
                 "path": active["path"] if has_active else "",
                 "theme": self._configured["theme"],
                 "sidebar_collapsed": bool(self._configured.get("sidebar_collapsed", False)),
@@ -145,7 +160,7 @@ class ConfigStore:
                 "counts": counts,
                 "default_export_dir": self._configured["default_export_dir"],
                 "cache_dir": str(self.bridge.libraries_root),
-                "reader_ready": self.bridge.reader_ready(),
+                "reader_ready": kernel["ready"],
                 "thumb_schema_version": THUMB_SCHEMA_VERSION,
             }
 

@@ -16,17 +16,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from core.engine_reader import EngineReader
+from core.kernel_files import reader_env
 from core.kernel_registry import KernelRegistry
 from core.reader_protocol import KernelManifest
+from core.unity_selftest import (
+    ABI, BRIDGE, FEATURES, FIXTURES, FORMATS, LICENSES, NATIVE, RUNTIME, VC_RUNTIME, selftest_unity,
+)
 
 VERSION = (ROOT / "src/core/VERSION").read_text(encoding="ascii").strip()
-BRIDGE = "GameArkive.Bridge"
 READER = Path("readers/AnimeStudio")
-NATIVE = (
-    "AnimeStudio.ACL.DB.dll", "AnimeStudio.ACL.SR.dll", "AnimeStudio.ACL.ZZZ.dll",
-    "AnimeStudio.FBXNative.dll", "AnimeStudio.Ooz.dll", "libSkiaSharp.dll",
-    "Texture2DDecoderNative.dll", "x64/acl.dll",
-)
+BUNDLED = Path("readers/unity")
 
 
 def version_resource() -> str:
@@ -80,12 +79,19 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def assemble_reader(upstream: Path, root: Path) -> None:
+def assemble_reader(upstream: Path, root: Path, version: str | None = None) -> None:
     """只从本次发布输出选取运行文件。不要把解压目录里的其他程序写进清单。"""
     source = upstream / "bin"
     target = root / "bin"
     root.mkdir(parents=True)
     shutil.copyfile(upstream / "LICENSE", root / "LICENSE")
+    if version:
+        (root / "licenses").mkdir()
+        shutil.copyfile(ROOT / "LICENSE", root / "licenses/GameArkive.txt")
+        shutil.copyfile(ROOT / "THIRD-PARTY.md", root / "licenses/THIRD-PARTY.md")
+        (root / "fixtures").mkdir()
+        for name, content in FIXTURES.items():
+            (root / name).write_bytes(content)
     deps = json.loads((source / f"{BRIDGE}.deps.json").read_text(encoding="utf-8-sig"))
     packages = deps["targets"][deps["runtimeTarget"]["name"]]
     names = [file for package in packages.values() for file in package.get("runtime", {})]
@@ -94,7 +100,7 @@ def assemble_reader(upstream: Path, root: Path) -> None:
     for name in [*names, *NATIVE, f"{BRIDGE}.exe", f"{BRIDGE}.deps.json", f"{BRIDGE}.runtimeconfig.json"]:
         (target / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, target / name)
-    for name in ("vcruntime140.dll", "vcruntime140_1.dll"):
+    for name in VC_RUNTIME:
         shutil.copyfile(Path(sys.base_prefix) / name, target / name)
 
     # 声明宿主预期契约，不能先运行待校验内核、再无条件采信它自报的能力。
@@ -102,24 +108,20 @@ def assemble_reader(upstream: Path, root: Path) -> None:
              for path in sorted(root.rglob("*")) if path.is_file()]
     manifest = {
         "manifest_version": 1, "kernel_id": "gamearkive.unity", "engine": "unity",
-        "kernel_version": VERSION, "upstream_version": "AnimeStudioUltimate-1.8.1",
+        "kernel_version": version or VERSION, "upstream_version": "AnimeStudioUltimate-1.8.1",
         "protocol_version": 2, "protocol_minor": 0, "rid": "win-x64", "entry": f"bin/{BRIDGE}.exe",
-        "runtime": {"tfm": "net9.0", "roll_forward": "Major"},
-        "supported_formats": {"model": ["fbx"], "motion": ["grm1", "fbx-animation"], "image": ["png"],
-                              "textures": ["png"], "export": ["fbx", "fbx-animation", "png"]},
-        "features": ["index.delta", "textures.lazy", "motion.layers", "motion.morph"],
-        "reader_abi": {"locator": 1, "index": 2, "sidecar": "unity-cab-3", "model": 4, "motion": 1, "texture": 1},
-        "licenses": ["LICENSE"], "files": files,
+        "runtime": RUNTIME, "supported_formats": FORMATS, "features": FEATURES, "reader_abi": ABI,
+        "licenses": LICENSES if version else ["LICENSE"], "files": files,
     }
     (root / "kernel.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
     KernelManifest.load(root)
 
 
-def add_reader(stage: Path, app: Path) -> None:
+def add_reader(stage: Path, app: Path, destination: Path = READER) -> None:
     source = stage / READER
     manifest = KernelManifest.load(source)
     for name in ["kernel.json", *(item["path"] for item in manifest.files)]:
-        target = app / READER / name
+        target = app / destination / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, target)
     shutil.copytree(stage / "runtime", app / "runtime")
@@ -155,13 +157,13 @@ def add_notices(app: Path) -> None:
                 shutil.copyfile(file.locate(), dest)
 
 
-def verify(folder: Path, stage: Path) -> None:
+def verify(folder: Path, stage: Path, destination: Path = READER) -> None:
     app = folder / "app"
     if {p.name for p in folder.iterdir()} != {"app", "GameArkive.exe"}:
         raise RuntimeError("便携版顶层目录不符合预期")
     for name in ("core/VERSION", "gui/web/index.html", *builtin_mappings(),
                  "webview/lib/Microsoft.Web.WebView2.Core.dll", "pythonnet/runtime/Python.Runtime.dll",
-                 "runtime/ThirdPartyNotices.txt", "readers/AnimeStudio/LICENSE"):
+                 "runtime/ThirdPartyNotices.txt", destination / "LICENSE"):
         if not (app / name).is_file():
             raise FileNotFoundError(name)
     for item in app.rglob("*"):
@@ -169,10 +171,8 @@ def verify(folder: Path, stage: Path) -> None:
             ".fbx", ".motion", ".blk", ".bundle", ".mp4", ".sqlite", ".log",
         }:
             raise RuntimeError(f"发现非发布文件：{item.relative_to(folder)}")
-    runtime = str(app / "runtime")
-    env = dict(os.environ, DOTNET_ROOT=runtime, DOTNET_ROOT_X64=runtime, DOTNET_ROLL_FORWARD="Major",
-               TEMP=str(stage), TMP=str(stage), DOTNET_CLI_HOME=str(stage))
-    handle = KernelRegistry(reader_dir=app / READER).resolve("unity")
+    env = reader_env(stage, app / "runtime")
+    handle = KernelRegistry(reader_dir=app / destination).resolve("unity")
     exe = handle.entry_path
     for path in handle.root.rglob("*"):
         if path.name.startswith(("Mono.Cecil", "ReaderPolicy")) or (path.suffix.lower() == ".exe" and path != exe):
@@ -182,6 +182,9 @@ def verify(folder: Path, stage: Path) -> None:
         return {p: (p.stat().st_mtime_ns, sha256(p) if p.is_file() else None) for p in folder.rglob("*")}
 
     before = snapshot()
+    if destination == BUNDLED:
+        with tempfile.TemporaryDirectory(dir=stage) as work:
+            selftest_unity(handle, cwd=Path(work), env=reader_env(Path(work), app / "runtime"))
     EngineReader(handle, env=env, cwd=stage).capabilities()
     output = subprocess.check_output([exe, "games"], cwd=stage, env=env, timeout=30)
     if "ZZZ" not in json.loads(output):
@@ -197,14 +200,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="只做隔离构建和检查，不生成发布包")
     parser.add_argument("--assemble-reader", nargs=2, type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--kernel-version", default=VERSION, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if sys.platform != "win32" or sys.maxsize <= 2**32:
         raise SystemExit("需要 Windows x64 版 Python")
     if args.assemble_reader:
         source, root = args.assemble_reader
-        assemble_reader(source, root)
+        assemble_reader(source, root, args.kernel_version)
         handle = KernelRegistry(reader_dir=root).resolve("unity")
-        EngineReader(handle, cwd=source.parent).capabilities()
+        with tempfile.TemporaryDirectory(dir=source.parent) as work:
+            selftest_unity(handle, cwd=Path(work))
         print(f"kernel.json: {len(handle.manifest.files)} files, SHA-256 + protocol v2 OK: {root}")
         return
     build = ROOT / "build"
@@ -219,9 +224,9 @@ def main():
         subprocess.run([shutil.which("pwsh") or "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                         "-File", ROOT / "scripts/build_bridge.ps1", "-PackageStage", stage], cwd=ROOT, check=True)
         folder = build_window(stage)
-        add_reader(stage, folder / "app")
+        add_reader(stage, folder / "app", BUNDLED)
         add_notices(folder / "app")
-        verify(folder, stage)
+        verify(folder, stage, BUNDLED)
         print(f"GameArkive {VERSION} 便携版检查通过。")
         if args.check:
             return

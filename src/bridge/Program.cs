@@ -68,8 +68,14 @@ internal static class Program
 {
     internal static bool Stdio { get; private set; }
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetDefaultDllDirectories(DllImportSearchPath flags);
+
     public static int Main(string[] args)
     {
+        // 进程可能切换工作目录；不从当前目录或 PATH 查找 DLL。
+        if (!SetDefaultDllDirectories(DllImportSearchPath.ApplicationDirectory | DllImportSearchPath.System32))
+            return 1;
         Console.OutputEncoding = new UTF8Encoding(false);
         Console.InputEncoding = new UTF8Encoding(false);
         CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;

@@ -144,14 +144,15 @@ class ThumbStore:
         entity, model, _ = self._selection(entity_id, model_id)
         fingerprint = self._thumb_fingerprint(entity, self._adapter)
         return {"library_id": self._configured["active_library"], "revision": fingerprint["revision"],
-                "model_id": model["id"], "thumb_fingerprint": store.digest((fingerprint, store.dependency(model)))}
+                "model_id": model["id"], "thumb_fingerprint": store.digest((
+                    self.bridge.registry.generation, fingerprint, store.dependency(model)))}
 
     def thumb_info(self, entity_id: str) -> dict:
         """返回实体的有效 3D 封面信息；低于当前 schema 版本（如旧黑图）视为待生成不展示。"""
         return self._thumb_info_for_entity(self._entities.get(entity_id))
 
-    def save_3d_thumb(self, entity_id: str, data_url: str, has_textures: bool = True, degraded: bool = False,
-                      library_id=None, revision=None, model_id=None, thumb_fingerprint=None) -> dict:
+    @staticmethod
+    def _decode_thumb(data_url):
         if not isinstance(data_url, str):
             raise ValueError("缩略图数据无效。")
         if data_url.startswith("data:image/webp;base64,"):
@@ -164,8 +165,12 @@ class ThumbStore:
         raw = base64.b64decode(data_url.split(",", 1)[1], validate=True)
         if len(raw) < 128 or len(raw) > 4 * 1024 * 1024:
             raise ValueError("缩略图大小超出允许范围。")
+        return ext, raw
 
-        with self._asset_lock:
+    def save_3d_thumb(self, entity_id: str, data_url: str, has_textures: bool = True, degraded: bool = False,
+                      library_id=None, revision=None, model_id=None, thumb_fingerprint=None) -> dict:
+        with self.kernel_lease(), self._asset_lock:
+            ext, raw = self._decode_thumb(data_url)
             entity = self._get(entity_id)
             if any(v is not None for v in (library_id, revision, model_id, thumb_fingerprint)):
                 if self.thumb_context(entity_id, model_id) != {
@@ -206,7 +211,7 @@ class ThumbStore:
             return self.thumb_info(entity_id)
 
     def invalidate_entity_thumb(self, entity_id: str, clear_model_cache: bool = True) -> dict:
-        with self._asset_lock:
+        with self.kernel_lease(), self._asset_lock:
             entity = self._get(entity_id)
             self._remove_thumb_files_locked(entity.thumb_key)
             if clear_model_cache and entity.native and entity.models:
@@ -216,7 +221,7 @@ class ThumbStore:
             return {"id": entity_id, "cleared": True}
 
     def invalidate_section_thumbs(self, section: str, mode: str = "stale", clear_model_cache: bool = True) -> dict:
-        with self._asset_lock:
+        with self.kernel_lease(), self._asset_lock:
             items = self._sections.get(section, ())
             cleared_ids = []
             for entity in items:

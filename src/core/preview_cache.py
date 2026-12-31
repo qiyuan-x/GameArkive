@@ -11,6 +11,7 @@ from . import artifact_store as store
 from .artifact_store import PREVIEW_CACHE_SCHEMA
 from .contracts import IMAGE_EXT, read_json, scoped, stamp, write_json
 from .fs_utils import is_reparse
+from .kernel_gate import kernel_task
 from .reader_protocol import ReaderProtocolError, verify_files
 
 
@@ -38,6 +39,7 @@ class PreviewCache:
                 return folder / name
         return None
 
+    @kernel_task
     def invalidate_model_cache(self, catalog: dict, model: dict) -> None:
         if not catalog or not model:
             return
@@ -95,6 +97,7 @@ class PreviewCache:
         data = cls.texture_manifest(fbx)
         return data["diffuse_files"] if data is not None else None
 
+    @kernel_task
     def preview_fbx(
         self,
         catalog: dict,
@@ -267,6 +270,7 @@ class PreviewCache:
 
             return target_fbx
 
+    @kernel_task
     def preview_image(self, catalog: dict, item: dict, out_png: Path | None = None) -> Path:
         identity = store.owner(catalog, item, "image")
         folder = self._artifact_dir(identity)

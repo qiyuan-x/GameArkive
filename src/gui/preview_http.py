@@ -103,7 +103,7 @@ class PreviewSite:
                     self.send_header("Content-Length", str(os.fstat(handle.fileno()).st_size))
                     self.send_header("X-Content-Type-Options", "nosniff")
                     is_media = path.startswith(("/asset/", "/image/"))
-                    self.send_header("Cache-Control", "private, max-age=3600" if is_media else "no-store")
+                    self.send_header("Cache-Control", "private, no-cache" if is_media else "no-store")
                     self.send_header(
                         "Content-Security-Policy",
                         "default-src 'self'; script-src 'self' 'unsafe-inline'; "
@@ -162,6 +162,14 @@ class PreviewSite:
             tokens[path] = token
             files[token] = (path, version)
             return token
+
+    def revoke_all(self) -> None:
+        """切换后拒绝重用旧 URL；已打开文件的请求仍按原租约结束。"""
+        with self.lock:
+            self.assets.clear()
+            self.tokens.clear()
+            self.images.clear()
+            self.image_tokens.clear()
 
     def forget_folder(self, folder: Path) -> bool:
         with self.lock:

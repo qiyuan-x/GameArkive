@@ -5,13 +5,33 @@ from __future__ import annotations
 import tempfile
 import threading
 from collections import deque
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from . import artifact_store as store
 from .contracts import read_json, scoped, write_json
+from .kernel_gate import kernel_task
+from .reader_protocol import BUSY, ReaderProtocolError
 
 
 class TextureQueue:
+    @contextmanager
+    def pause_textures(self):
+        """关入口后撤销排队任务；已开始的补图持有独立租约，随其余任务一起排空。"""
+        with self._tex_cond:
+            self._tex_paused = True
+            self._tex_queue.clear()
+            self._tex_queued_keys.clear()
+            self._tex_cond.notify_all()
+        try:
+            yield
+        finally:
+            with self._tex_cond:
+                self._tex_paused = False
+                self._tex_errors.clear()
+                self._tex_cond.notify_all()
+
+    @kernel_task
     def stop_library_jobs(self, library_id: str | None = None) -> None:
         """调用方阻止新请求，先撤掉排队任务，再等正在写盘的任务结束。"""
         root = self.library_dir(library_id) if library_id else self.libraries_root
@@ -28,8 +48,9 @@ class TextureQueue:
         self.daemon.reset()
 
     def texture_error(self, folder: Path) -> str:
+        key = str(folder.resolve())
         with self._tex_cond:
-            return self._tex_errors.get(str(folder.resolve()), "")
+            return self._tex_errors.get(key, "")
 
     @staticmethod
     def texture_terminal(folder: Path, revision=None, material_version=None, key=None) -> dict:
@@ -83,6 +104,7 @@ class TextureQueue:
         return self.texture_terminal(folder, catalog.get("revision", ""), options.get("material_version", 0),
                                      store.digest([options, aux_refs]))
 
+    @kernel_task
     def ensure_full_textures(self, catalog: dict, model: dict, aux_refs: tuple = (), **options) -> None:
         folder, _, _ = self.texture_context(catalog, model, aux_refs)
         key = str(folder.resolve())
@@ -95,8 +117,12 @@ class TextureQueue:
                     self._tex_queue.appendleft(job)
                     break
             self._tex_cond.wait_for(lambda: key not in self._tex_queued_keys and key != self._tex_active_key)
-            if not self._current_textures(folder, catalog, options, aux_refs):
-                raise RuntimeError(self._tex_errors.get(key, "贴图补全未完成，请重试。"))
+            paused = self._tex_paused or self._tex_stop
+            error = self._tex_errors.get(key, "贴图补全未完成，请重试。")
+        if not self._current_textures(folder, catalog, options, aux_refs):
+            if paused:
+                raise ReaderProtocolError(BUSY, "补图任务已取消，请稍后重试。", True)
+            raise RuntimeError(error)
 
     def full_textures_state(self, folder: Path, revision=None, material_version=None) -> tuple[bool, bool]:
         key = str(folder.resolve())
@@ -105,6 +131,7 @@ class TextureQueue:
             pending = not terminal and (key in self._tex_queued_keys or self._tex_active_key == key)
         return terminal.get("status") == "complete", pending
 
+    @kernel_task
     def enqueue_full_textures(self, catalog: dict, model: dict, aux_refs: tuple = (), **options) -> bool:
         """完整和降级终态都不重复入队；解码或写盘失败不写终态。"""
         if not catalog or not model:
@@ -117,7 +144,7 @@ class TextureQueue:
             return False
         key = str(folder.resolve())
         with self._tex_cond:
-            if self._tex_stop:
+            if self._tex_stop or self._tex_paused:
                 return False
             if key in self._tex_queued_keys or self._tex_active_key == key:
                 return True
@@ -132,25 +159,29 @@ class TextureQueue:
 
     def _tex_worker_loop(self) -> None:
         while True:
-            with self._tex_cond:
-                while not self._tex_stop and not self._tex_queue:
-                    self._tex_cond.wait()
-                if self._tex_stop:
-                    self._tex_active_key = None
-                    return
-                key, catalog, model, aux_refs, options = self._tex_queue.popleft()
-                self._tex_queued_keys.discard(key)
-                self._tex_active_key = key
-            try:
-                self._run_full_textures_job(catalog, model, aux_refs, options)
-            except Exception as exc:
+            with ExitStack() as job:
                 with self._tex_cond:
-                    self._tex_errors[key] = f"贴图补全失败：{exc}"
-            finally:
-                with self._tex_cond:
-                    if self._tex_active_key == key:
+                    self._tex_cond.wait_for(lambda: self._tex_stop or self._tex_queue)
+                    if self._tex_stop:
+                        return
+                    key, catalog, model, aux_refs, options = self._tex_queue.popleft()
+                    self._tex_queued_keys.discard(key)
+                    # 领取和取租约不可分离；否则被唤醒的旧任务可能等切换完成才真正开始。
+                    try:
+                        job.enter_context(self.gate.lease())
+                    except ReaderProtocolError:
+                        self._tex_cond.notify_all()
+                        continue
+                    self._tex_active_key = key
+                try:
+                    self._run_full_textures_job(catalog, model, aux_refs, options)
+                except Exception as exc:
+                    with self._tex_cond:
+                        self._tex_errors[key] = f"贴图补全失败：{exc}"
+                finally:
+                    with self._tex_cond:
                         self._tex_active_key = None
-                    self._tex_cond.notify_all()
+                        self._tex_cond.notify_all()
 
     def _run_full_textures_job(self, catalog: dict, model: dict, aux_refs: tuple, options: dict) -> None:
         folder, request, missing = self.texture_context(catalog, model, aux_refs)

@@ -4,10 +4,25 @@ from __future__ import annotations
 
 import os
 import subprocess
+from functools import wraps
 from pathlib import Path
 
 from core.library_service import LibraryService
 from .preview_http import PreviewSite
+
+
+def _kernel_task(method):
+    """覆盖从桌面请求进入到注册最后一个 HTTP 令牌的整个区间。"""
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        # pywebview 只传位置参数。前端在可选业务参数之前附带请求发起时的代次。
+        generation = None
+        if args and isinstance(args[0], dict) and "kernel_generation" in args[0]:
+            generation = args[0]["kernel_generation"]
+            args = args[1:]
+        with self._library.kernel_lease(generation):
+            return method(self, *args, **kwargs)
+    return run
 
 
 class Api:
@@ -18,6 +33,7 @@ class Api:
         self._site = site
         if site is not None:
             self._library.bridge.forget_folder = site.forget_folder
+            self._library.on_kernel_changed = site.revoke_all
         self._webview = webview_module
         self._window = None
         self._allowed_reveal_roots: set[Path] = set()
@@ -74,9 +90,23 @@ class Api:
     def configuration(self):
         return self._attach_library_icons(self._library.configuration())
 
+    def choose_kernel_zip(self):
+        paths = self._window.create_file_dialog(
+            self._webview.FileDialog.OPEN, allow_multiple=False, file_types=("内核包 (*.zip)",),
+        )
+        return str(paths[0]) if paths else ""
+
+    def import_kernel(self, path, expected_sha256):
+        return self._library.import_kernel(path, expected_sha256)
+
+    def restore_builtin(self):
+        return self._library.restore_builtin()
+
+    @_kernel_task
     def switch_library(self, library_id):
         return self._attach_library_icons(self._library.switch_library(library_id))
 
+    @_kernel_task
     def remove_library(self, library_id):
         config = self._library.remove_library(library_id)
         return self._attach_library_icons(config)
@@ -106,9 +136,11 @@ class Api:
                 self._apply_thumb_info(item, self._library.thumb_info(item["id"]))
         return items
 
+    @_kernel_task
     def section_items(self, section=None):
         return self._with_thumbs(self._library.section_items(section))
 
+    @_kernel_task
     def search_indexed(self, query="", limit_per_section=80):
         blocks = self._library.search_indexed(query, limit_per_section=limit_per_section)
         for blk in blocks:
@@ -118,6 +150,7 @@ class Api:
                     self._apply_thumb_info(item, info)
         return blocks
 
+    @_kernel_task
     def overview_sections(self, limit=6, query=""):
         """空查询先截取再读封面，搜索则匹配该游戏所有 3D 实体。"""
         cfg = self._library.configuration()
@@ -135,9 +168,11 @@ class Api:
             })
         return out
 
+    @_kernel_task
     def entity_detail(self, entity_id):
         return self._library.entity_detail(entity_id)
 
+    @_kernel_task
     def preview(self, entity_id, model_id=None, action_id=None, all_textures=False, force_refresh=False, background=False):
         with self._library._asset_lock:
             context = self._library.thumb_context(entity_id, model_id)
@@ -163,6 +198,7 @@ class Api:
             "texture_error": error,
         }
 
+    @_kernel_task
     def model_textures(self, entity_id, model_id=None):
         fbx_file, textures, complete, pending = self._library.model_textures(entity_id, model_id)
         if fbx_file is None:
@@ -177,6 +213,7 @@ class Api:
             "error": self._library.bridge.texture_error(fbx_file.parent),
         }
 
+    @_kernel_task
     def preview_animation(self, entity_id, model_id, action_id, background=False, include_expressions=False):
         file, action_name, _ = self._library.preview(
             entity_id, model_id, action_id,
@@ -187,6 +224,7 @@ class Api:
         _, url = self._site.register(file)
         return {"url": url, "action": action_name, **self._library.bridge.extraction_info(file)}
 
+    @_kernel_task
     def preview_companion_idle(self, entity_id, model_id, companion_code, background=False, match_action_name=""):
         res = self._library.preview_companion_idle(
             entity_id,
@@ -208,13 +246,14 @@ class Api:
     def preview_progress(self):
         return self._library.bridge.preview_progress
 
+    @_kernel_task
     def save_thumb(self, entity_id, data_url, has_textures=True, degraded=False, context=None):
-        if context is not None and (not isinstance(context, dict) or set(context) != {
+        if (not isinstance(context, dict) or set(context) != {
             "library_id", "revision", "model_id", "thumb_fingerprint"
         } or not all(isinstance(v, str) for v in context.values())):
             raise ValueError("封面版本信息无效。")
         info = self._library.save_3d_thumb(entity_id, data_url, has_textures=bool(has_textures),
-                                           degraded=bool(degraded), **(context or {}))
+                                           degraded=bool(degraded), **context)
         return {
             "url": self._site.register_image(info["path"], info["updated_at"]),
             "ready": info["ready"],
@@ -224,12 +263,15 @@ class Api:
             "updated_at": info["updated_at"],
         }
 
+    @_kernel_task
     def invalidate_thumb(self, entity_id, clear_model_cache=True):
         return self._library.invalidate_entity_thumb(entity_id, clear_model_cache=bool(clear_model_cache))
 
+    @_kernel_task
     def invalidate_section_thumbs(self, section, mode="stale", clear_model_cache=True):
         return self._library.invalidate_section_thumbs(section, mode=mode, clear_model_cache=bool(clear_model_cache))
 
+    @_kernel_task
     def preview_media(self, media_id, library_id=None):
         png_path, item = self._library.preview_media(media_id, library_id=library_id)
         return {
@@ -242,6 +284,7 @@ class Api:
             "url": self._site.register_image(png_path),
         }
 
+    @_kernel_task
     def export_fbx(self, entity_id, model_id, action_id=None, target_dir=None, prompt_folder=True, anim_only=False):
         dest = self._resolve_export_target(target_dir, bool(prompt_folder))
         if not dest:
@@ -257,6 +300,7 @@ class Api:
         self._remember_reveal_root(res["export_root"])
         return res
 
+    @_kernel_task
     def export_textures(self, entity_id, model_id, filename=None, target_dir=None, prompt_folder=True):
         dest = self._resolve_export_target(target_dir, bool(prompt_folder))
         if not dest:
@@ -265,6 +309,7 @@ class Api:
         self._remember_reveal_root(res["export_root"])
         return res
 
+    @_kernel_task
     def export_media(self, media_id, target_dir=None, prompt_folder=True, library_id=None):
         dest = self._resolve_export_target(target_dir, bool(prompt_folder))
         if not dest:
@@ -291,6 +336,7 @@ class Api:
     def set_theme(self, theme):
         return self._attach_library_icons(self._library.set_theme(theme))
 
+    @_kernel_task
     def sync_directory(self, folder=None, scopes=None, adapter_id=None):
         result = self._library.sync_directory(folder, scopes, adapter_id=adapter_id)
         return self._attach_library_icons(result)
@@ -306,9 +352,11 @@ class Api:
     def cache_usage(self):
         return self._library.cache_usage()
 
+    @_kernel_task
     def prune_stale_cache(self, library_id=None):
         return self._library.prune_stale_cache(library_id)
 
+    @_kernel_task
     def clear_cache(self, all_libraries=False):
         config = self._library.clear_cache(all_libraries is True)
         return self._attach_library_icons(config)

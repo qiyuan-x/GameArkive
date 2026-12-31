@@ -1,11 +1,11 @@
 /** 应用入口：侧边栏可收起为窄图标栏、无游戏时彻底清零、返回列表保留滚动位置。 */
 
 import { $, api, btn, el, errorText, libraryVersion, makeGameBadge, notice } from './api.js';
-import { initBrowser, loadCurrentSection, patchCardThumbDom, resetLibraryBrowser, syncBatchRefreshButton } from './browser.js';
+import { initBrowser, loadCurrentSection, patchCardThumbDom, refreshKernelCards, resetLibraryBrowser, syncBatchRefreshButton } from './browser.js';
 import { initLibraryModal, openLibraryModal, populateModal } from './library_modal.js';
 import { state } from './state.js';
 import { catalogFor } from './games/catalogs.mjs';
-import { initStudio, leaveStudio, openEntity, openMediaLightbox, resetStudioCache, setStudioBackdrop } from './studio.js';
+import { initStudio, leaveStudio, openEntity, openMediaLightbox, refreshStudioKernel, resetStudioCache, setStudioBackdrop } from './studio.js';
 import { thumbRefresher } from './thumb_queue.js';
 
 let booted = false;
@@ -217,7 +217,11 @@ async function boot() {
       ? preferredSection
       : (firstWithItems ? firstWithItems.id : 'overview');
     await openSection(target);
-  }, beforeLibraryChange);
+  }, beforeLibraryChange, async cfg => {
+    const previous = state.config?.kernel;
+    await refreshConfig(cfg);
+    await Promise.all([refreshKernelCards(), refreshStudioKernel(previous)]);
+  });
 
   $('sidebar-toggle-btn').addEventListener('click', async () => {
     const next = !state.sidebarCollapsed;
@@ -234,6 +238,7 @@ async function boot() {
   });
 
   const cfg = await refreshConfig();
+  if (cfg?.kernel?.message) notice(cfg.kernel.message, { error: !cfg.kernel.ready });
   applyTheme(cfg?.theme || 'dark', true);
   applySidebarCollapsed(Boolean(cfg?.sidebar_collapsed));
 

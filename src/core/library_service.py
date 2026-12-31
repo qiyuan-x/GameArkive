@@ -20,11 +20,14 @@ from .export_files import ExportFiles
 from .fs_utils import safe_entries
 from .index_store import INDEX_SCHEMA, IndexStore
 from .pe_icon import ensure_game_icon
+from .reader_protocol import BUSY, STALE_GENERATION, ReaderProtocolError
 from .thumb_store import THUMB_SCHEMA_VERSION
 
 
 class LibraryService(ConfigStore, IndexStore, CacheInventory):
     """通用多游戏资源库服务（按游戏隔离缓存、分组结果持久化秒切、移除自动清盘）。"""
+
+    DRAIN_TIMEOUT = 10
 
     def __init__(self, home: Path | str, reader_dir: Path | str | None = None, sample_dir: Path | str | None = None):
         self.home = Path(home).resolve()
@@ -35,6 +38,9 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
 
         self._lock = RLock()
         self._scan_lock = Lock()
+        self._kernel_update = Lock()
+        self._switch_status = None
+        self.on_kernel_changed = lambda: None
         self._io_locks = WeakValueDictionary()
         self._generation = 0
         self._projections = OrderedDict()
@@ -47,20 +53,82 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
         self._sections: dict[str, list] = {}
         self._media_by_id: dict[str, dict] = {}
         self._thumb_meta: dict[str, dict] = {}
-        self._configured = self._load_config()
-        self.refresh()
+        try:
+            self._configured = self._load_config()
+            self.refresh()
+        except BaseException:
+            self.bridge.close()
+            raise
 
     def close(self) -> None:
-        self.bridge.close()
+        with self._kernel_update:
+            self.bridge.close()
+
+    @contextmanager
+    def kernel_lease(self, generation=None):
+        with self.bridge.gate.lease():
+            if generation is not None and (type(generation) is not int or generation != self.bridge.registry.generation):
+                raise ReaderProtocolError(STALE_GENERATION, "提取内核已更换，请刷新后重试。", True)
+            yield
+
+    @contextmanager
+    def _drain_kernel(self):
+        bridge = self.bridge
+        with bridge.gate.exclusive(), bridge.pause_textures():
+            bridge.cancel()  # 已进入发布阶段的扫描不可取消，等待整个事务退出。
+            bridge.gate.wait_idle(self.DRAIN_TIMEOUT)
+            with self._library_change():
+                generation = bridge.registry.generation
+                # 指针替换与首轮健康检查之间的临时状态不能暴露给配置查询。
+                with self._lock:
+                    self._switch_status = self.kernel_status()
+                try:
+                    yield
+                finally:
+                    changed = generation != bridge.registry.generation
+                    with self._lock:
+                        self._switch_status = None
+                        if changed:
+                            # 切后回滚也进入新代。仅调整内存投影，不重写配置、索引和旧产物。
+                            self._invalidate_projections()
+                            self._last_preview = None
+                            bridge._binding = bridge._sidecar_check = None
+                            if self._catalog:
+                                self._catalog = self._current_reader(self._catalog)
+                                for entity in self._entities.values():
+                                    if not entity.sample:
+                                        entity.native = self._catalog
+                    if changed:
+                        self.on_kernel_changed()
+
+    def _switch_kernel(self, path, digest):
+        if not self._kernel_update.acquire(blocking=False):
+            raise ReaderProtocolError(BUSY, "正在切换提取内核，请稍后重试。", True)
+        try:
+            if self.bridge._closed:
+                raise ReaderProtocolError(BUSY, "读取器已关闭。", True)
+            self.bridge.switch_kernel(path, digest, self._drain_kernel)
+            return self.kernel_status()
+        finally:
+            self._kernel_update.release()
+
+    def import_kernel(self, path: str, expected_sha256: str) -> dict:
+        if not path:
+            raise ValueError("请选择离线内核包。")
+        return self._switch_kernel(path, expected_sha256)
+
+    def restore_builtin(self) -> dict:
+        return self._switch_kernel(None, "")
 
     @contextmanager
     def _library_change(self):
-        if not self._scan_lock.acquire(blocking=False):
-            raise RuntimeError("正在更新游戏库，请等待完成或取消扫描。")
-        try:
-            yield
-        finally:
-            self._scan_lock.release()
+        with self.kernel_lease():
+            if not self._scan_lock.acquire(blocking=False):
+                raise RuntimeError("正在更新游戏库，请等待完成或取消扫描。")
+            try:
+                yield
+            finally:
+                self._scan_lock.release()
 
     def library_icon_path(self, library_id: str) -> Path | None:
         with self._lock:
@@ -248,7 +316,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
         include_expressions: bool = False,
     ) -> tuple[Path, str | None, list[dict]]:
         anim_only = anim_only or (motion_only and action_id is not None)
-        with self._asset_lock:
+        with self.kernel_lease(), self._asset_lock:
             entity, model, action = self._selection(entity_id, model_id, action_id)
             adapter = self._adapter
             if entity.sample:
@@ -287,7 +355,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
 
     def model_textures(self, entity_id: str, model_id: str | None = None) -> tuple[Path | None, list[dict], bool, bool]:
         """查询当前模型缓存目录中的已落盘贴图列表，以及后台补全完成状态 (complete, pending)。"""
-        with self._asset_lock:
+        with self.kernel_lease(), self._asset_lock:
             entity, model, _ = self._selection(entity_id, model_id, None)
             if entity.sample:
                 fbx_file = model["path"]
@@ -319,7 +387,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
         match_action_name: str = "",
     ) -> tuple[Path, str] | None:
         """由当前游戏决定是否有同行者，以及适用的动作和表情。"""
-        with self._asset_lock:
+        with self.kernel_lease(), self._asset_lock:
             entity, model, _ = self._selection(entity_id, model_id, None)
             if entity.sample or not entity.native:
                 return None
@@ -367,7 +435,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
             yield self.bridge.preview_image(catalog, item), item
 
     def preview_media(self, media_id: str, library_id: str | None = None) -> tuple[Path, dict]:
-        with self._media_file(media_id, library_id) as result:
+        with self.kernel_lease(), self._media_file(media_id, library_id) as result:
             return result
 
     def _export_files(self, target_dir: str | Path) -> ExportFiles:
@@ -387,7 +455,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
         include_textures: bool = True,
         anim_only: bool = False,
     ) -> dict:
-        with self._asset_lock:
+        with self.kernel_lease(), self._asset_lock:
             dest = self._export_files(target_dir)
             entity, model, action = self._selection(entity_id, model_id, action_id)
             if anim_only and not action:
@@ -425,7 +493,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
         target_dir: str | Path,
         filename: str | None = None,
     ) -> dict:
-        with self._asset_lock:
+        with self.kernel_lease(), self._asset_lock:
             dest = self._export_files(target_dir)
             entity, model, _ = self._selection(entity_id, model_id)
             dest.folder(entity.name)
@@ -447,7 +515,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
             return dest.textures(entity.name, source.parent, textures, filename is not None)
 
     def export_media(self, media_id: str, target_dir: str | Path, library_id: str | None = None) -> dict:
-        with self._media_file(media_id, library_id) as (png_path, item):
+        with self.kernel_lease(), self._media_file(media_id, library_id) as (png_path, item):
             dest = self._export_files(target_dir)
             folder = dest.folder(item["group"] or "2D")
             target = dest.unique(folder, safe_name(item["name"]), ".png")

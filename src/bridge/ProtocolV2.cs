@@ -104,6 +104,9 @@ internal sealed class ProtocolV2(TextWriter output)
         {
             switch (op)
             {
+                case "selftest":
+                    var fixtures = Path.GetFullPath("../fixtures", AppContext.BaseDirectory);
+                    return ServeEngine.CheckFixtures(fixtures, OutputDirectory(req, fixtures));
                 case "probe": return Probe(req);
                 case "index":
                     _generation = Number(req, "generation");

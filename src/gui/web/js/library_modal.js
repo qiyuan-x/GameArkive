@@ -4,6 +4,7 @@ import { $, api, btn, el, errorText, formatBytes, formatEta, libraryVersion, mak
 import { state } from './state.js';
 
 let onLibraryChanged = null;
+let onKernelChanged = null;
 let beforeChange = null;
 let busy = false;
 let usageEpoch = 0;
@@ -20,6 +21,60 @@ function setBusy(value) {
   busy = value;
   for (const node of $('library-modal').querySelectorAll('button, input')) {
     if (node.id !== 'cancel-scan') node.disabled = value;
+  }
+  const kernel = state.config?.kernel;
+  $('restore-kernel').disabled = value || Boolean(kernel?.builtin && kernel.ready);
+}
+
+function kernelMessage(text, isError = false) {
+  const box = $('kernel-status');
+  box.textContent = text || '';
+  box.hidden = !text;
+  box.classList.toggle('error', isError);
+  if (text && !$('library-modal').hidden) box.scrollIntoView({ block: 'nearest' });
+}
+
+function toggleKernelForm(open) {
+  $('kernel-form').hidden = !open;
+  $('import-kernel').setAttribute('aria-expanded', String(open));
+  if (open) {
+    $('kernel-path').focus();
+    $('kernel-form').scrollIntoView({ block: 'nearest' });
+  } else {
+    $('kernel-path').value = '';
+    $('kernel-digest').value = '';
+  }
+}
+
+async function changeKernel(restore) {
+  if (busy) return;
+  const path = $('kernel-path').value;
+  const digest = $('kernel-digest').value.trim();
+  if (!restore && !path.trim()) return kernelMessage('请选择 ZIP 文件或内核目录。', true);
+  if (!restore && !/^[a-f\d]{64}$/i.test(digest)) {
+    return kernelMessage('请输入从独立可信渠道获取的 64 位 SHA-256。', true);
+  }
+  setBusy(true);
+  kernelMessage('正在验证内核并等待当前任务完成…');
+  try {
+    let failure = '';
+    try {
+      if (restore) await api('restore_builtin');
+      else await api('import_kernel', path, digest);
+    } catch (err) {
+      failure = errorText(err);
+    }
+    // 提交后回滚也会推进代次，不能继续使用旧令牌。
+    const cfg = await api('configuration');
+    const changed = cfg.kernel.generation !== state.config?.kernel?.generation;
+    if (changed) await onKernelChanged(cfg);
+    if (failure) return kernelMessage([failure, changed && cfg.kernel.message].filter(Boolean).join(' '), true);
+    toggleKernelForm(false);
+    kernelMessage(restore ? '已恢复内置内核。' : '验证通过，已启用新内核。');
+  } catch (err) {
+    kernelMessage(errorText(err), true);
+  } finally {
+    setBusy(false);
   }
 }
 
@@ -39,9 +94,10 @@ async function changeLibrary(method, ...args) {
   }
 }
 
-export function initLibraryModal(changeCallback, beforeCallback) {
+export function initLibraryModal(changeCallback, beforeCallback, kernelCallback) {
   onLibraryChanged = changeCallback;
   beforeChange = beforeCallback;
+  onKernelChanged = kernelCallback;
 
   window.addEventListener('keydown', event => {
     if (event.key === 'Escape' && !$('library-modal').hidden && !event.defaultPrevented && !event.isComposing) {
@@ -54,6 +110,23 @@ export function initLibraryModal(changeCallback, beforeCallback) {
   $('library-modal').addEventListener('click', e => {
     if (e.target === $('library-modal') && !state.syncing) closeLibraryModal();
   });
+
+  $('import-kernel').addEventListener('click', () => {
+    kernelMessage('');
+    toggleKernelForm($('kernel-form').hidden);
+  });
+  for (const [id, method] of [['choose-kernel-zip', 'choose_kernel_zip'], ['choose-kernel-dir', 'choose_folder']]) {
+    $(id).addEventListener('click', async () => {
+      try {
+        const path = await api(method);
+        if (path) $('kernel-path').value = path;
+      } catch (err) {
+        kernelMessage(errorText(err), true);
+      }
+    });
+  }
+  $('enable-kernel').addEventListener('click', () => changeKernel(false));
+  $('restore-kernel').addEventListener('click', () => changeKernel(true));
 
   $('choose-source').addEventListener('click', async () => {
     try {
@@ -187,6 +260,11 @@ async function detectDirectory(folder) {
 export function populateModal(cfg) {
   if (!cfg) return;
   $('app-version').textContent = cfg.app_version ? 'v' + cfg.app_version : '';
+  const kernel = cfg.kernel;
+  const version = kernel?.version ? 'Unity ' + kernel.version : '未安装';
+  const source = kernel?.ready ? (kernel.builtin ? '内置' : '已导入') : '暂不可用';
+  $('kernel-version').textContent = [version, source, kernel?.compatible === false ? '当前库需更新扫描' : '']
+    .filter(Boolean).join(' · ');
   const epoch = ++usageEpoch;
   $('stat-cache').textContent = '统计中…';
   if (!$('library-modal').hidden) {
@@ -206,12 +284,14 @@ export function populateModal(cfg) {
 export function openLibraryModal() {
   $('library-modal').hidden = false;
   populateModal(state.config);
+  kernelMessage(state.config?.kernel?.message);
   setStatus(state.config?.settings_error || '', Boolean(state.config?.settings_error));
   $('source-path').value = '';
 }
 
 export function closeLibraryModal() {
   if (busy) return;
+  toggleKernelForm(false);
   $('library-modal').hidden = true;
 }
 

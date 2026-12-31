@@ -87,6 +87,10 @@ class ReaderBinding:
         return folder, raw, entries, private
 
     def prepare_export(self, catalog, model, clip=None, aux_refs=(), *, operation, folder, include_expressions=False):
+        if (self.view_reader and catalog.get("reader_abi")
+                and catalog["reader_abi"] != self.view_reader["reader_abi"]):
+            # 未经业务层重新绑定的旧快照不能给新内核的输出打上旧缓存键。
+            raise RuntimeError("STALE_GENERATION: 读取 ABI 已变化，请刷新或更新游戏库。")
         root = self.validate_game_root(catalog["root"])
         library = self.library_catalog_dir(catalog["library_id"])
         profile = catalog.get("profile") or "Normal"

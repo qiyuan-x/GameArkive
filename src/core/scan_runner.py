@@ -59,6 +59,10 @@ def _recent_rate(samples: deque, now: float, done: int) -> float:
 class ScanRunner:
     @contextmanager
     def scan_session(self):
+        with self.gate.lease():
+            yield from self._scan_session()
+
+    def _scan_session(self):
         owner = threading.get_ident()
         with self._proc_lock:
             if self._closed:
@@ -165,6 +169,10 @@ class ScanRunner:
     @contextmanager
     def publish_catalog(self, library_id: str, staged: Path):
         """目录整体切换；配置写入失败时还原清单、读模型和私有表。"""
+        with self.gate.lease():
+            yield from self._publish_catalog(library_id, staged)
+
+    def _publish_catalog(self, library_id, staged):
         if not staged.is_dir():
             self._begin_publish()
             yield
@@ -172,6 +180,8 @@ class ScanRunner:
         catalog = read_json(staged / "catalog.json")
         if catalog.get("library_id") != library_id or catalog.get("catalog_schema") != 3:
             raise ValueError("扫描结果不完整。")
+        if self.view_reader and catalog.get("built_by") != self.view_reader["built_by"]:
+            raise RuntimeError("STALE_GENERATION: 扫描结果来自旧内核，请重新扫描。")
         verify_files(staged, catalog["sidecars"])
         cards = read_json(staged / "cards.json")
         if (cards["source_stamp"] != stamp(staged / "catalog.json")

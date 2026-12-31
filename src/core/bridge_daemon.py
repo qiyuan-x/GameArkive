@@ -32,6 +32,7 @@ def _export_request(payload: dict) -> dict:
 class BridgeDaemon(EngineReader):
     def __init__(self, client: BridgeClient):
         super().__init__(client.kernel_handle, env=client.reader_environment, cwd=client.data / "temp")
+        self.gate = client.gate
         self._source = self._catalog = self._profile = None
         atexit.register(self.shutdown)
 
@@ -51,7 +52,7 @@ class BridgeDaemon(EngineReader):
             if on_progress:
                 on_progress(frame.get("stage") or "", int(frame.get("pct") or 0))
 
-        with self._slot(background):
+        with self.gate.lease(), self._slot(background):
             if (self._proc is None or self._proc.poll() is not None
                     or (self._source, self._profile) != (source, profile)):
                 self._close_locked()

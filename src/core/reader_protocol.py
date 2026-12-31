@@ -17,6 +17,10 @@ from .fs_utils import _linked
 
 PROTOCOL_VERSION = 2
 MAX_FRAME_BYTES = 1 << 20
+MAX_KERNEL_FILES = 128
+MAX_KERNEL_FILE = 64 << 20
+MAX_KERNEL_TOTAL = 128 << 20
+MAX_MANIFEST = 256 << 10
 
 UNTRUSTED = "UNTRUSTED"
 HASH_MISMATCH = "HASH_MISMATCH"
@@ -210,20 +214,26 @@ def verify_files(root: Path, files: list) -> None:
         raise ReaderProtocolError(UNTRUSTED, "清单文件缺失或不可读。") from exc
 
 
-def _payload_files(root: Path) -> set[str]:
+def _payload_files(root: Path, declared: set[str]) -> set[str]:
+    directories = {parent.as_posix() for name in declared for parent in Path(name).parents}
     pending = [root]
     found = set()
     while pending:
         folder = pending.pop()
         _regular(folder, directory=True)
-        for path in folder.iterdir():
-            info = path.lstat()
-            if _linked(info):
-                raise ReaderProtocolError(UNTRUSTED, "内核包含重解析点。")
-            if stat.S_ISDIR(info.st_mode):
-                pending.append(path)
-            else:
-                found.add(path.relative_to(root).as_posix())
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                name = path.relative_to(root).as_posix()
+                info = entry.stat(follow_symlinks=False)
+                if _linked(info):
+                    raise ReaderProtocolError(UNTRUSTED, "内核包含重解析点。")
+                if stat.S_ISDIR(info.st_mode) and name in directories:
+                    pending.append(path)
+                elif stat.S_ISREG(info.st_mode) and (name == "kernel.json" or name in declared):
+                    found.add(name)
+                else:
+                    raise ReaderProtocolError(UNTRUSTED, "内核包含清单外的文件或目录。")
     found.discard("kernel.json")  # 只排除根清单，子目录内的同名文件也是载荷。
     return found
 
@@ -279,7 +289,8 @@ def _runtime_matches(declared, actual) -> bool:
 
 def _document(root: Path):
     path = _root(root) / "kernel.json"
-    _regular(path)
+    if _regular(path).st_size > MAX_MANIFEST:
+        raise ReaderProtocolError(UNTRUSTED, "内核清单过大。")
     raw = path.read_bytes()
     return raw, _json_object(raw, UNTRUSTED)
 
@@ -328,11 +339,17 @@ class KernelManifest:
             extensions = (".exe", ".dll", ".py") if allow_python else (".exe", ".dll")
             if entry.parts[0] != "bin" or entry.suffix.lower() not in extensions:
                 raise ReaderProtocolError(UNTRUSTED, "不支持的内核入口。")
-            verify_files(root, data.get("files"))
+            files = data.get("files")
+            if (not isinstance(files, list) or len(files) > MAX_KERNEL_FILES
+                    or any(not isinstance(row, dict) or type(row.get("size")) is not int
+                           or not 0 <= row["size"] <= MAX_KERNEL_FILE for row in files)
+                    or sum(row["size"] for row in files) > MAX_KERNEL_TOTAL):
+                raise ReaderProtocolError(UNTRUSTED, "内核文件清单无效或超限。")
+            verify_files(root, files)
             declared = {row["path"] for row in data["files"]}
             if data["entry"] not in declared or not declared.issuperset(data["licenses"]):
                 raise ReaderProtocolError(UNTRUSTED, "入口或许可文件未列入摘要清单。")
-            if declared != _payload_files(root):
+            if declared != _payload_files(root, declared):
                 raise ReaderProtocolError(UNTRUSTED, "内核目录与文件清单不符。")
             return cls(hashlib.sha256(raw).hexdigest(), **{
                 f.name: _freeze(data[f.name]) for f in fields(cls) if f.name != "manifest_sha256"
