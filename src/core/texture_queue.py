@@ -194,11 +194,11 @@ class TextureQueue:
 
     def _decode_textures(self, output, catalog, model, options, aux_refs, request, missing):
         game_path, reader_file, profile, private = request
-        formats = catalog.get("supported_formats", {}).get("textures") or ["png"]
+        fmt = store.select_format(store.supported_formats(catalog), "textures")
         res = self.daemon.request(
             game_path, reader_file, profile,
             {
-                **options, **private, "format": formats[0],
+                **options, **private, "format": fmt,
                 "cmd": "export_textures_only", "entry_ref": store.reference(model),
                 "output_dir": str(output), "low_priority": True,
             },

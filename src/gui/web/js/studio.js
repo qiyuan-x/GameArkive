@@ -11,7 +11,7 @@ import { state } from './state.js';
 import { degradedPreview, thumbRefresher } from './thumb_queue.js';
 import { createStudioPanels } from './studio_panels.js';
 import { createStudioShowcase } from './studio_showcase.js';
-import { exportFbx, exportTextures, exportMedia } from './studio_export.js';
+import { exportModel, exportTextures, exportMedia } from './studio_export.js';
 import { closeLightbox, handleLightboxKey } from './lightbox.js';
 
 export { openMediaLightbox } from './lightbox.js';
@@ -239,14 +239,12 @@ export function initStudio(cbs) {
     const menu = $('studio-export-menu');
     menu.hidden = !menu.hidden;
   });
-  $('export-model-fbx').addEventListener('click', () => {
-    $('studio-export-menu').hidden = true;
-    exportFbx(drawTransport, false);
-  });
-  $('export-action-fbx').addEventListener('click', () => {
-    $('studio-export-menu').hidden = true;
-    exportFbx(drawTransport, true);
-  });
+  for (const [id, format] of [['export-model-fbx', 'fbx'], ['export-model-glb', 'glb'], ['export-action-fbx', 'fbx-animation']]) {
+    $(id).addEventListener('click', () => {
+      $('studio-export-menu').hidden = true;
+      return exportModel(drawTransport, format);
+    });
+  }
   $('export-all-tex').addEventListener('click', () => {
     $('studio-export-menu').hidden = true;
     exportTextures(drawTransport, null);
@@ -332,6 +330,7 @@ function togglePopover(name) {
 
 function syncRenderButtons(mode) {
   for (const b of document.querySelectorAll('[data-render]')) {
+    b.hidden = Boolean(state.embeddedActions) && ['toon', 'clay_wireframe'].includes(b.dataset.render);
     b.classList.toggle('active', b.dataset.render === mode);
   }
   $('outline-row').hidden = mode !== 'toon';
@@ -379,6 +378,7 @@ function findCardItem(entityId) {
 }
 
 function disposeViewer() {
+  state.embeddedActions = null;
   retainedPreview = null;
   if (!viewer) return;
   try {
@@ -424,7 +424,10 @@ export async function refreshStudioKernel(previous) {
   const version = ++state.revision;
   stopTexFillPoll();
   thumbContext = null;
-  if (!viewer?.model || !state.entity || !state.model) return leaveStudio();
+  if (!viewer?.model || viewer.preparing || !state.entity || !state.model) return leaveStudio();
+  viewer.invalidateRequests();
+  state.entity.supported_formats = {};
+  drawTransport();
   thumbRefresher.pause();
   if (state.showcaseMode) leaveShowcase();
   // 显示中的画面和可供新动作复用的骨架是两件事。重新核验失败时保留前者。
@@ -447,13 +450,17 @@ export async function refreshStudioKernel(previous) {
   }
   // 可读旧库仍需更新扫描。由后端逐项复核来源和定位表，再恢复本代绑定。
   try {
-    const result = await api('preview', state.entity.id, state.model.id, state.shownActionId);
+    const result = await api('preview', state.entity.id, state.model.id, state.embeddedActions ? null : state.shownActionId);
     if (version !== state.revision) return;
+    if (result.format !== viewer.asset.format) throw new Error('预览格式已切换，请重新选择模型。');
+    state.entity.supported_formats = result.supported_formats;
+    viewer.asset.supported_formats = result.supported_formats;
     state.loadedEntityId = state.entity.id;
     state.loadedModelId = state.model.id;
     retainedPreview = null;
     syncShowcaseControls();
     thumbContext = result.thumb_context;
+    drawTransport();
     state.textures = result.textures || [];
     degradedModel = degradedPreview(result);
     setStageStatus(state.shownActionId ? 'motion' : 'static');
@@ -553,6 +560,7 @@ export async function openEntity(entityId) {
 async function selectModelVariant(model) {
   if (!model || model.id === state.model?.id) return;
   if (state.showcaseMode) leaveShowcase();
+  state.embeddedActions = null;
   state.model = model;
   resetLayerDetails();
   $('action-search').value = '';
@@ -569,19 +577,19 @@ async function selectModelVariant(model) {
 }
 
 async function resolveCompanionUrlsForAction(action, { companionsOnly = false, nextClip = false } = {}) {
-  if (!action || !viewer || !state.entity || !state.model) return [];
+  if (!action || !viewer || state.embeddedActions || !state.entity || !state.model) return [];
   const entityId = state.entity.id;
   const modelId = state.model.id;
   const requests = [];
   const overlay = !companionsOnly && activeCatalog().skinOverlay?.(action, state.model, state.entity);
   if (overlay) {
     requests.push(api('preview_animation', entityId, modelId, overlay.id)
-      .then(res => ({ key: 'skin_overlay', url: res.url })));
+      .then(res => ({ ...res, key: 'skin_overlay' })));
   }
   for (const comp of viewer.getCompanionActors(nextClip)) {
     if (comp.actorCode === state.entity.code) continue;
     requests.push(api('preview_companion_idle', entityId, modelId, comp.actorCode, false, action.name)
-      .then(res => res?.found && { key: comp.bipName, url: res.url }));
+      .then(res => res?.found && { ...res, key: comp.bipName }));
   }
   // 附加轨缺失不得阻断主体。
   const rows = await Promise.allSettled(requests);
@@ -590,10 +598,10 @@ async function resolveCompanionUrlsForAction(action, { companionsOnly = false, n
 
 async function syncLayerAnimations(version, action, companionsOnly = false) {
   const layers = await resolveCompanionUrlsForAction(action, { companionsOnly });
-  for (const { url, key } of layers) {
+  for (const layer of layers) {
     if (version !== state.revision) return;
     try {
-      await viewer.applyCompanionAnimation(url, key, () => version === state.revision);
+      await viewer.applyCompanionAnimation(layer, layer.key, () => version === state.revision);
     } catch {
       // 附加轨无法解析时保留主动作。
     }
@@ -627,7 +635,7 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
   }
 
   const prevShownId = state.shownActionId;
-  const prevAction = state.entity.actions?.find(a => a.id === prevShownId) || null;
+  const prevAction = (state.embeddedActions || state.entity.actions)?.find(a => a.id === prevShownId) || null;
   state.changing = true;
   state.action = action;
   syncShowcaseControls();
@@ -640,11 +648,12 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
     try {
       const withExpressions = keepShowcase || action.id === pickIdleActionForModel(state.model)?.id
         || Boolean(activeCatalog().needsExpressions?.(action));
-      const animRes = await api('preview_animation', state.entity.id, state.model.id, action.id, false, withExpressions);
+      const animRes = state.embeddedActions ? { format: 'glb', clip_index: action.clip_index }
+        : await api('preview_animation', state.entity.id, state.model.id, action.id, false, withExpressions);
       if (version !== state.revision) return false;
       setStageStatus('loading-motion', '加载动作…', false, 80);
       reportExtraction(animRes, true);
-      const ok = await viewer.applyAnimation(animRes.url, () => version === state.revision);
+      const ok = await viewer.applyAnimation(animRes, () => version === state.revision);
       if (version !== state.revision) return false;
       if (!ok) throw new Error('动作未能加载。');
       state.shownActionId = action.id;
@@ -675,6 +684,7 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
   state.textures = [];
   drawTextures();
   retainedPreview = null;
+  state.embeddedActions = null;
   viewer?.clear();
   drawMeshes();
   state.shownActionId = null;
@@ -706,19 +716,15 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
   }, 180);
 
   try {
-    const result = await api('preview', state.entity.id, state.model.id, action?.id || null, allTextures, false, false);
+    const result = await api('preview', state.entity.id, state.model.id,
+      action?.clip_index == null ? action?.id || null : null, allTextures, false, false);
     stopPoll();
     if (version !== state.revision) return false;
     state.textures = result.textures || [];
     degradedModel = degradedPreview(result);
     reportExtraction(result);
     if (result.texture_error) notice(`补全贴图失败：${result.texture_error}`, { error: true });
-    if (result.textures_complete || !result.textures_pending) {
-      stopTexFillPoll();
-      drawTextures();
-    } else {
-      scheduleTexFillPoll(state.entity.id, state.model.id);
-    }
+    drawTextures();
 
     if (!viewer) {
       const { ModelViewer } = await import('./viewer.js');
@@ -735,11 +741,8 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
     }
 
     viewer.speed = Number($('speed').value);
-    const initialTextures = state.textures;
-    const loaded = await viewer.load(result.url, Boolean(action), {
-      textures: initialTextures,
+    const loaded = await viewer.load(result, Boolean(action) || result.format === 'glb', {
       layerNames: state.model.layer_names,
-      materials: result.materials,
       showcasePose: keepShowcase ? state.showcaseTab : '',
       showcaseCamera: keepShowcase ? currentVariantShowcase()?.camera : null,
       adapterId: state.config?.adapter || '',
@@ -751,12 +754,26 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
     });
     if (version !== state.revision) return false;
     if (!loaded) throw new Error('模型未能加载。');
-    if (initialTextures !== state.textures) await viewer.updateMaterialMaps?.(state.textures);
-    if (version !== state.revision) return;
+    // 首批 FBX 相对贴图读取结束后，才能请求可能轮换成员令牌的补图结果。
+    if (!result.textures_complete && result.textures_pending) scheduleTexFillPoll(state.entity.id, state.model.id);
 
     thumbContext = result.thumb_context;
+    state.entity.supported_formats = result.supported_formats;
     state.loadedEntityId = state.entity.id;
     state.loadedModelId = state.model.id;
+    if (result.format === 'glb') {
+      // 内嵌轨只在当前模型内寻址；本地选择项不作为业务 ID 发送给内核。
+      state.embeddedActions = viewer.asset.clips.flatMap((clip, index) => clip.duration > 0 && clip.tracks.length
+        ? [{ id: 'embedded:' + index, clip_index: index, name: clip.name || '动作 ' + (index + 1),
+          group: '内嵌', duration: clip.duration }] : []);
+      action = state.embeddedActions.find(a => a.clip_index === (result.clip_index ?? state.embeddedActions[0]?.clip_index)) || null;
+      state.action = action;
+      state.actionGroup = '全部';
+      updateStudioMetaLine();
+      drawActions();
+      drawTextures();
+    }
+    syncRenderButtons(viewer.renderMode);
     state.shownActionId = action?.id || null;
     state.changing = false;
     setStageStatus(action ? 'motion' : 'static');

@@ -90,6 +90,9 @@ class ThumbStore:
         idle = entity.actions.get(idle_id, {})
         native = entity.native or {}
         versions = store.abi(native, "model", "texture", "material", "renderer")
+        formats = store.supported_formats(native).get("model", ())
+        if next((fmt for fmt in formats if fmt in ("fbx", "glb")), None) == "glb":
+            versions["format"] = "glb"
         if idle:
             versions.update(store.abi(native, "motion"))
         return {
@@ -203,7 +206,8 @@ class ThumbStore:
                 "version": THUMB_SCHEMA_VERSION, "artifact": store.file_record(target),
                 **fingerprint,
                 "has_textures": bool(has_textures and not degraded),
-                "untextured": bool(entity.default_model().get("untextured")),
+                # 自包含 GLB 允许合法纯色 PBR；不能把外部贴图数量当作渲染成功条件。
+                "untextured": fingerprint["abi"].get("format") == "glb" or bool(entity.default_model().get("untextured")),
                 "degraded": degraded,
                 "updated_at": int(time.time() * 1000),
             }

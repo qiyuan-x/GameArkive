@@ -19,7 +19,7 @@ function orbitShot(start, end, t) {
   };
 }
 
-export function computeBodyBounds(model) {
+export function computeBodyBounds(model, neutral = false) {
   model.updateMatrixWorld(true);
   const visibleMeshes = [];
   model.traverse(node => {
@@ -27,8 +27,8 @@ export function computeBodyBounds(model) {
       visibleMeshes.push(node);
     }
   });
-  const preferred = visibleMeshes.filter(node => /(?:^|[ _])(?:body|face|hair|head)(?:[ _0-9]|$)|^body/i.test(node.name));
-  const bodyOnly = visibleMeshes.filter(node => !/(?:weapon|floater|cannon|sticker|^fx|^eff_|wing)/i.test(node.name));
+  const preferred = neutral ? visibleMeshes : visibleMeshes.filter(node => /(?:^|[ _])(?:body|face|hair|head)(?:[ _0-9]|$)|^body/i.test(node.name));
+  const bodyOnly = neutral ? [] : visibleMeshes.filter(node => !/(?:weapon|floater|cannon|sticker|^fx|^eff_|wing)/i.test(node.name));
   const targetList = preferred.length ? preferred : (bodyOnly.length ? bodyOnly : visibleMeshes);
 
   const box = new THREE.Box3();
@@ -81,8 +81,8 @@ function computeFaceTarget(model, bodyBox, heads, strategy = defaultRig) {
 /**
  * 计算完整全身构图：默认采用 3/4 微侧面视角（约 28° 偏角），展示更自然的站姿轮廓。
  */
-export function computePortraitShot(model, aspect, angleMode = 'side34') {
-  const { box } = computeBodyBounds(model);
+export function computePortraitShot(model, aspect, angleMode = 'side34', neutral = false) {
+  const { box } = computeBodyBounds(model, neutral);
   const center = box.getCenter(new THREE.Vector3());
   const size = box.getSize(new THREE.Vector3());
   const fovRad = THREE.MathUtils.degToRad(28);
@@ -140,7 +140,7 @@ export class ViewerCamera {
     }
 
     if (box.isEmpty()) {
-      box = computeBodyBounds(this.model).box;
+      box = computeBodyBounds(this.model, this.asset?.profile.native).box;
     }
     if (box.isEmpty()) return;
 
@@ -189,7 +189,7 @@ export class ViewerCamera {
       this._uiCam.userOverride = false;
     }
     this.resize();
-    const { box } = computeBodyBounds(this.model);
+    const { box } = computeBodyBounds(this.model, this.asset?.profile.native);
     const center = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3());
     const baseDist = Math.max(size.y, size.x / Math.max(0.4, this.camera.aspect), size.z) * 2.42;
@@ -211,7 +211,7 @@ export class ViewerCamera {
       offset = new THREE.Vector3(0, baseDist * 1.05, baseDist * 0.08);
     } else if (preset === 'bottom') {
       offset = new THREE.Vector3(0, -baseDist * 1.05, baseDist * 0.08);
-    } else if (preset === 'face') {
+    } else if (preset === 'face' && !this.asset?.profile.native) {
       const face = computeFaceTarget(this.model, box, this.rigHeads, rendererFor(this.adapterId).rig);
       target = face.center;
       offset = new THREE.Vector3(0, face.dist * 0.02, face.dist);

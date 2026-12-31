@@ -12,12 +12,31 @@ from .catalog import digest, file_record as _file_record
 from .contracts import read_json, write_json
 from .fs_utils import _linked, is_reparse
 from .reader_protocol import ReaderProtocolError, checked_stamps, verify_files
+from .unity_selftest import FORMATS
 
 
 PREVIEW_CACHE_SCHEMA = "v5"
 MANIFEST = ".artifacts.json"
 # 前台生成与后台补图共用目录，只串行化很短的清单读改写。
 _publish = Lock()
+
+
+def supported_formats(catalog):
+    # 未带能力字段的旧 Unity 调用方仍使用既有契约。显式声明缺失某类操作时不得回退。
+    if "supported_formats" not in catalog and "catalog_schema" not in catalog and catalog.get("engine", "unity") == "unity":
+        return FORMATS
+    return catalog.get("supported_formats") or {}
+
+
+def select_format(formats, kind, requested=None, *, export=False):
+    """按操作协商。export 是额外交付限制，不能单独授权 model 或 motion。"""
+    known = {"model": ("fbx", "glb"), "motion": ("fbx-animation" if export else "grm1",),
+             "textures": ("png",), "image": ("png",)}
+    for fmt in formats.get(kind, ()):
+        if (fmt in known[kind] and (requested is None or requested == fmt)
+                and (not export or fmt in formats.get("export", ()))):
+            return fmt
+    raise ValueError("当前内核不支持该操作或格式。")
 
 
 def reference(row):
@@ -47,16 +66,16 @@ def diagnostics(catalog, model, result, missing=()):
     return values
 
 
-def owner(catalog, row, kind="model", *, missing=()):
+def owner(catalog, row, kind="model", *, missing=(), fmt=None):
     image = kind == "image"
-    formats = catalog.get("supported_formats", {}).get(kind) or ["png" if image else "fbx"]
+    fmt = select_format(supported_formats(catalog), kind, fmt)
     revision = catalog.get("revision") or catalog.get("id")
     if not revision:
         revision = digest([str(catalog["root"]), catalog.get("files", {}), dependency(row)])
     return {
         **({"missing_dependencies": missing} if missing else {}),
         "schema": PREVIEW_CACHE_SCHEMA, "library_id": catalog["library_id"], "engine": catalog.get("engine", ""),
-        "profile": catalog.get("profile", ""), "kind": kind, "format": formats[0],
+        "profile": catalog.get("profile", ""), "kind": kind, "format": fmt,
         "entry_ref": reference(row), "content_stamp": row.get("content_stamp", ""),
         # 当前 Unity 未证明完整的间接依赖闭包，按库代次保守失效。
         "revision": revision,

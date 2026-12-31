@@ -90,7 +90,8 @@ class CardIndex:
                     or expected != _checksum(payload)):
                 return None
             current = self._current_reader(native)
-            if current.get("reader_abi") != native.get("reader_abi"):
+            if (current.get("reader_abi") != native.get("reader_abi")
+                    or current.get("supported_formats") != native.get("supported_formats")):
                 return None
             adapter = get_adapter(native["adapter"])
             specs = {spec.id: spec for spec in adapter.sections()}

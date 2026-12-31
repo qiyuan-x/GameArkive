@@ -48,7 +48,7 @@ export function createStudioShowcase(studio, panels) {
       api('preview_animation', state.entity.id, state.model.id, action.id, false, true),
       resolveCompanionUrlsForAction(action, { nextClip: true }),
     ]);
-    const motion = { url: main.url, companions };
+    const motion = { main, companions };
     session.motions.set(key, motion);
     return motion;
   }
@@ -90,8 +90,8 @@ export function createStudioShowcase(studio, panels) {
       if (version !== state.revision) return false;
 
       const result = await studio.viewer.playShowcaseSequence({
-        transUrl: transRes?.url || '',
-        loopUrl: loopRes?.url || '',
+        transition: transRes?.main,
+        loop: loopRes.main,
         companionTransUrls: transRes?.companions || [],
         companionLoopUrls: loopRes.companions,
         fromTab, toTab, camera: sc.camera,

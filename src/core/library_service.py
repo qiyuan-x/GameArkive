@@ -11,7 +11,7 @@ from weakref import WeakValueDictionary
 
 from games import get_adapter, resolve_adapter_for_directory
 from games.mapping_store import clear_mapping_cache, set_user_mappings_root
-from . import __version__
+from . import __version__, artifact_store as store
 from .bridge_client import BridgeClient, SCAN_SCHEMA
 from .config_store import ConfigStore
 from .cache_inventory import CacheInventory
@@ -284,6 +284,19 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
             raise ValueError("该条目不存在，请返回列表刷新。")
         return self._entities[entity_id]
 
+    def supported_formats(self, entity_id):
+        entity = self._get(entity_id)
+        if entity.sample:
+            # 既有本地样例是独立 FBX 文件，不是读取器输出的 GRM1 或纯动画 FBX。
+            return {"model": ["fbx"], "motion": ["fbx"], "textures": ["png"], "export": ["fbx", "png"]}
+        return store.supported_formats(entity.native or {})
+
+    def export_format(self, entity_id, fmt):
+        if fmt not in ("fbx", "glb", "fbx-animation"):
+            raise ValueError("不支持的模型或动画导出格式。")
+        kind = "motion" if fmt == "fbx-animation" else "model"
+        return store.select_format(self.supported_formats(entity_id), kind, fmt, export=True)
+
     def _selection(self, entity_id: str, model_id: str | None = None, action_id: str | None = None):
         entity = self._get(entity_id)
         chosen_model_id = model_id or entity.default_model().get("id")
@@ -314,17 +327,22 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
         require_manifest: bool = False,
         motion_only: bool = False,
         include_expressions: bool = False,
+        *, model_format: str | None = None,
     ) -> tuple[Path, str | None, list[dict]]:
         anim_only = anim_only or (motion_only and action_id is not None)
         with self.kernel_lease(), self._asset_lock:
             entity, model, action = self._selection(entity_id, model_id, action_id)
             adapter = self._adapter
+            formats = self.supported_formats(entity_id)
+            fmt = store.select_format(formats, "model", model_format)
+            if motion_only and not action:
+                raise ValueError("请先选择一个动作。")
             if entity.sample:
                 file_path = (action or model)["path"]
                 if not file_path.is_file():
                     raise FileNotFoundError(f"找不到模型文件：{file_path}")
             else:
-                rebase_bone = adapter.rebase_bone_for_clip(action["name"]) if action else None
+                rebase_bone = adapter.rebase_bone_for_clip(action["name"]) if action and fmt == "fbx" else None
                 file_path = self.bridge.preview_fbx(
                     entity.native,
                     model,
@@ -335,15 +353,18 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
                     rebase_bone=rebase_bone,
                     background=background,
                     require_manifest=require_manifest,
-                    **adapter.preview_options(model),
+                    **(adapter.preview_options(model) if fmt == "fbx" else {}),
+                    model_format=None if anim_only else fmt,
                     anim_only=bool(anim_only and action),
                     motion_only=motion_only,
                     include_expressions=include_expressions,
                 )
             if not anim_only and not background:
                 self._last_preview = file_path
-            textures = [] if (anim_only and action) else self.bridge.list_preview_textures(file_path, self._adapter.classify_texture)
-            if not entity.sample and not anim_only and not all_textures and not background and not require_manifest:
+            textures = [] if anim_only or fmt == "glb" else self.bridge.list_preview_textures(
+                file_path, self._adapter.classify_texture)
+            if (not entity.sample and not anim_only and fmt == "fbx" and "png" in formats.get("textures", ())
+                    and not all_textures and not background and not require_manifest):
                 # 前台秒开 BaseColor 后，立即入队低占用后台断点补全剩余贴图（法线/遮罩/光照/MatCap）
                 self.bridge.enqueue_full_textures(
                     entity.native,
@@ -357,6 +378,9 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
         """查询当前模型缓存目录中的已落盘贴图列表，以及后台补全完成状态 (complete, pending)。"""
         with self.kernel_lease(), self._asset_lock:
             entity, model, _ = self._selection(entity_id, model_id, None)
+            formats = self.supported_formats(entity_id)
+            if store.select_format(formats, "model") == "glb" or "png" not in formats.get("textures", ()):
+                return None, [], True, False
             if entity.sample:
                 fbx_file = model["path"]
                 return fbx_file, self.bridge.list_preview_textures(fbx_file, self._adapter.classify_texture), True, False
@@ -424,15 +448,17 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
         raise ValueError("未找到该 2D 图片。")
 
     @contextmanager
-    def _media_file(self, media_id, library_id):
+    def _media_file(self, media_id, library_id, *, export=False):
         with self._lock:
             generation = self._generation
         catalog, item = self._resolve_media(media_id, library_id)
+        formats = store.supported_formats(catalog)
+        fmt = store.select_format(formats, "image", export=export)
         with self._library_io(catalog["library_id"]):
             with self._lock:
                 if generation != self._generation:
                     raise ValueError("游戏库已变更，请刷新。")
-            yield self.bridge.preview_image(catalog, item), item
+            yield self.bridge.preview_image(catalog, item), {**item, "can_export": fmt in formats.get("export", ())}
 
     def preview_media(self, media_id: str, library_id: str | None = None) -> tuple[Path, dict]:
         with self.kernel_lease(), self._media_file(media_id, library_id) as result:
@@ -455,16 +481,25 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
         include_textures: bool = True,
         anim_only: bool = False,
     ) -> dict:
+        # 兼容使用默认产物的旧 Python 调用方。桌面接口显式指定目标格式。
         with self.kernel_lease(), self._asset_lock:
+            fmt = store.select_format(self.supported_formats(entity_id),
+                                      "motion" if anim_only else "model", export=True)
+            return self.export_model(entity_id, model_id, fmt, target_dir, action_id, include_textures)
+
+    def export_model(self, entity_id, model_id, fmt, target_dir, action_id=None, include_textures=True):
+        with self.kernel_lease(), self._asset_lock:
+            self.export_format(entity_id, fmt)
+            anim_only = fmt == "fbx-animation"
             dest = self._export_files(target_dir)
             entity, model, action = self._selection(entity_id, model_id, action_id)
             if anim_only and not action:
                 raise ValueError("请先选择一个动作后再导出骨骼动画。")
             dest.folder(entity.name)
-            with_textures = include_textures and not anim_only
+            with_textures = include_textures and fmt == "fbx"
             source, _, textures = self.preview(
                 entity_id, model_id, action_id, anim_only=anim_only,
-                require_manifest=with_textures and not entity.sample,
+                require_manifest=not entity.sample, model_format=None if anim_only else fmt,
             )
             if action:
                 base = safe_name(source.stem if entity.sample else action["name"])
@@ -483,7 +518,6 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
                 if names is None:
                     raise RuntimeError("读取器未返回 FBX 材质清单，请重新编译 Bridge。")
                 images = [scoped(source.parent, name) for name in names]
-            fmt = "fbx" if entity.sample else self.bridge.texture_manifest(source)["format"]
             return {**dest.model(entity.name, stem, source, images, fmt), "anim_only": bool(anim_only)}
 
     def export_textures(
@@ -494,6 +528,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
         filename: str | None = None,
     ) -> dict:
         with self.kernel_lease(), self._asset_lock:
+            store.select_format(self.supported_formats(entity_id), "textures", export=True)
             dest = self._export_files(target_dir)
             entity, model, _ = self._selection(entity_id, model_id)
             dest.folder(entity.name)
@@ -515,7 +550,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
             return dest.textures(entity.name, source.parent, textures, filename is not None)
 
     def export_media(self, media_id: str, target_dir: str | Path, library_id: str | None = None) -> dict:
-        with self.kernel_lease(), self._media_file(media_id, library_id) as (png_path, item):
+        with self.kernel_lease(), self._media_file(media_id, library_id, export=True) as (png_path, item):
             dest = self._export_files(target_dir)
             folder = dest.folder(item["group"] or "2D")
             target = dest.unique(folder, safe_name(item["name"]), ".png")

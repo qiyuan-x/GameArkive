@@ -1,4 +1,5 @@
-import { api, errorText, notice } from './api.js';
+import { $, api, errorText, notice } from './api.js';
+import { canExport } from './formats.mjs';
 import { state } from './state.js';
 
 /* ==================== 导出（用户自选本地文件夹） ==================== */
@@ -10,14 +11,34 @@ function notifyExportDone(message, revealPath) {
   });
 }
 
-export async function exportFbx(drawTransport, animOnly) {
+export function drawExportMenu(activeMotion) {
+  const formats = state.entity?.supported_formats;
+  const busy = state.changing || state.exporting;
+  let available = false;
+  function option(id, format, ready) {
+    const button = $(id);
+    button.hidden = !canExport(formats, format);
+    button.disabled = button.hidden || busy || !ready;
+    available ||= !button.hidden;
+  }
+  option('export-model-fbx', 'fbx', state.model);
+  option('export-model-glb', 'glb', state.model);
+  option('export-action-fbx', 'fbx-animation', activeMotion && state.action?.clip_index == null);
+  option('export-all-tex', 'png', state.loadedModelId);
+  $('studio-export-btn').disabled = !available;
+  if (!available) $('studio-export-menu').hidden = true;
+}
+
+export async function exportModel(drawTransport, format) {
   if (!state.entity || !state.model || state.exporting || state.changing) return;
-  if (animOnly && !state.shownActionId) return;
+  if (!canExport(state.entity.supported_formats, format)) return;
+  const animOnly = format === 'fbx-animation';
+  const actionId = state.action?.clip_index == null ? state.shownActionId || null : null;
+  if (animOnly && !actionId) return;
   state.exporting = true;
   drawTransport();
   try {
-    const actionId = animOnly ? state.shownActionId : (state.shownActionId || null);
-    const res = await api('export_fbx', state.entity.id, state.model.id, actionId, null, true, Boolean(animOnly));
+    const res = await api('export_model', state.entity.id, state.model.id, format, actionId);
     if (res?.cancelled) return;
     const count = (res.textures || 0) + (res.reused_textures || 0);
     const note = animOnly ? '（纯骨骼动画）' : (count ? `（含 ${count} 张贴图）` : '');
@@ -32,6 +53,7 @@ export async function exportFbx(drawTransport, animOnly) {
 
 export async function exportTextures(drawTransport, filename = null) {
   if (!state.entity || !state.model || state.exporting || state.changing) return;
+  if (!canExport(state.entity.supported_formats, 'png')) return;
   state.exporting = true;
   drawTransport();
   try {

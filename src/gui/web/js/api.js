@@ -31,7 +31,7 @@ export function btn(label, onClick, className = '') {
 const kernelTasks = new Set([
   'switch_library', 'remove_library', 'section_items', 'search_indexed', 'overview_sections', 'entity_detail',
   'preview', 'preview_animation', 'preview_companion_idle', 'model_textures', 'preview_media', 'save_thumb',
-  'invalidate_thumb', 'invalidate_section_thumbs', 'export_fbx', 'export_textures', 'export_media',
+  'invalidate_thumb', 'invalidate_section_thumbs', 'export_model', 'export_fbx', 'export_textures', 'export_media',
   'sync_directory', 'prune_stale_cache', 'clear_cache',
 ]);
 

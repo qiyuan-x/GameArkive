@@ -1,6 +1,7 @@
 import { $, api, errorText, formatBytes, notice } from './api.js';
 import { catalogFor } from './games/catalogs.mjs';
 import { state } from './state.js';
+import { canExport } from './formats.mjs';
 
 let mediaRevision = 0;
 let mediaViewer = null;
@@ -47,7 +48,7 @@ async function loadMediaImage(mediaId, partLabel = '', libraryId = null) {
     };
     img.alt = info.name;
     img.hidden = false;
-    $('lightbox-export').disabled = false;
+    $('lightbox-export').disabled = !info.can_export;
     img.src = info.url;
     $('lightbox').hidden = false;
   } catch (err) {
@@ -62,7 +63,7 @@ export function openTexLightbox(tex) {
   ++mediaRevision;
   closeMediaViewer();
   $('lightbox-img').hidden = false;
-  $('lightbox-export').disabled = false;
+  $('lightbox-export').disabled = !canExport(state.entity?.supported_formats, 'png');
   state.lightboxMode = 'tex';
   state.lightboxData = tex;
   $('lightbox-title').textContent = tex.name;

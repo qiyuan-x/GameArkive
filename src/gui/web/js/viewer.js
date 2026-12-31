@@ -2,19 +2,17 @@ import { collectAtlases } from './preview_materials.mjs';
 import { modalOpen } from './api.js';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+import { ModelLoader, MotionLoader } from './model_loaders.js';
 import {
   defaultRig, applyRigVisibility, syncStowedMeshes, indexRigBindings,
 } from './rig_binding.mjs';
-import { bindPreviewMeshes } from './skin_binding.mjs';
 import { rendererFor } from './games/renderers.mjs';
 import {
-  classifyMeshLayer, isLodProxyMesh, countTriangles, releaseObject, findPrimaryRootBone,
-  buildMeshCollections, alignModelInStage, encodeCanvasImage, createSafeLoadingManager,
-  textureUploader, waitModelTexturesReady, collectMeshes, previewMaterial, bindRig, checkStage,
+  classifyMeshLayer, countTriangles, releaseObject, findPrimaryRootBone, encodeCanvasImage,
+  textureUploader, previewMaterial, bindRig, checkStage,
   loadSurfaceMaps, attachCloneOverlay, attachOutline,
 } from './viewer_scene.js';
-import { sanitizeMorphTracks, ViewerMotion } from './viewer_motion.js';
+import { ViewerMotion } from './viewer_motion.js';
 import { computeBodyBounds, computePortraitShot, ViewerCamera } from './viewer_camera.js';
 import { SimpleSkeletonHelper } from './skeleton_helper.js';
 import { GIZMO_SCALE_FACTOR, createTransformGizmo, TransformGizmo } from './transform_gizmo.js';
@@ -245,7 +243,7 @@ export class ModelViewer {
     this.scene.add(this.floor);
 
     if (this.backdropKey === 'stage') {
-      const profile = rendererFor(this.adapterId);
+      const profile = rendererFor(this.adapterId, this.asset?.format);
       this._stageBgTex = createStageBgCanvasTexture(profile.drawStage);
       if (this._stageBgTex) profile.fitStage?.(this._stageBgTex, this.camera.aspect);
       this.scene.background = this._stageBgTex || new THREE.Color(profile.stageColor || preset.bg);
@@ -300,6 +298,7 @@ export class ModelViewer {
   }
 
   _applyRenderMode(mode) {
+    if (this.asset?.profile.native && (mode === 'toon' || mode === 'clay_wireframe')) mode = 'textured';
     this.renderMode = mode;
     const isClayLike = mode === 'clay' || mode === 'clay_wireframe';
     this.renderer.toneMapping = isClayLike ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
@@ -405,7 +404,8 @@ export class ModelViewer {
   hasMappedTextures() {
     for (const raw of this.rawMaterials.values()) {
       const list = Array.isArray(raw) ? raw : [raw];
-      if (list.some(m => Boolean(m?.map))) return true;
+      if (list.some(m => this.asset?.profile.native
+        ? Object.values(m).some(v => v?.isTexture) : Boolean(m?.map))) return true;
     }
     return false;
   }
@@ -417,7 +417,7 @@ export class ModelViewer {
     this.requestRender();
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
-    if (this._stageBgTex) rendererFor(this.adapterId).fitStage?.(this._stageBgTex, this.camera.aspect);
+    if (this._stageBgTex) rendererFor(this.adapterId, this.asset?.format).fitStage?.(this._stageBgTex, this.camera.aspect);
     this.camera.updateProjectionMatrix();
   }
 
@@ -433,8 +433,13 @@ export class ModelViewer {
     });
   }
 
-  clear() {
+  invalidateRequests() {
     this.serial++;
+    this.motionCache.clear();
+  }
+
+  clear() {
+    this.invalidateRequests();
     this._reportAfterLoad = false;
     this.preparing = false;
     this.surfacePass?.dispose();
@@ -462,7 +467,6 @@ export class ModelViewer {
     this.rigBindings.clear();
     this.rigHeads.clear();
     this.eyePairs.clear();
-    this.motionCache.clear();
     this._singleShotNext = null;
     this.undoStack = [];
     this.selectedMove = null;
@@ -495,13 +499,14 @@ export class ModelViewer {
       this.skeletonHelper = null;
     }
     this.mixer?.stopAllAction();
+    if (this.model) this.mixer?.uncacheRoot(this.model);
     if (this.model) this.stageAlignGroup.remove(this.model);
     this.inPlaceGroup.position.set(0, 0, 0);
     this.stageAlignGroup.position.set(0, 0, 0);
     this.stageAlignGroup.quaternion.identity();
     this.stageAlignGroup.scale.set(1, 1, 1);
-    releaseObject(this.model, extraMats, extraTex,
-      new Set([this.clayMaterial, this.clayWireMaterial, this.wireMaterial]));
+    this.asset?.dispose(extraMats, extraTex, new Set([this.clayMaterial, this.clayWireMaterial, this.wireMaterial]));
+    this.asset = null;
     this.renderer?.renderLists?.dispose?.();
     this.model = null;
     this.requestRender();
@@ -510,48 +515,28 @@ export class ModelViewer {
     this.report();
   }
 
-  async load(url, animate, { onProgress = null, layerNames = {}, materials = {}, textures = [], adapterId = '', showcasePose = '', showcaseCamera = null } = {}) {
+  async load(descriptor, animate, { onProgress = null, layerNames = {}, adapterId = '', showcasePose = '', showcaseCamera = null } = {}) {
     this.clear();
     const version = this.serial;
-
-    const manager = createSafeLoadingManager();
-    let resolveManager;
-    let managerPending = false;
-    const managerDone = new Promise(resolve => { resolveManager = resolve; });
-    manager.onStart = () => { managerPending = true; };
-    manager.onLoad = () => { resolveManager(); };
-    manager.onError = () => {};
-
-    onProgress?.('加载模型…', 72);
-    const model = await new FBXLoader(manager).loadAsync(url, ev => {
-      if (version !== this.serial) return;
-      if (ev && ev.lengthComputable && ev.total > 0) {
-        const ratio = Math.min(1, ev.loaded / ev.total);
-        onProgress?.('加载模型…', Math.round(72 + ratio * 14));
-      }
+    const current = () => version === this.serial;
+    const asset = await ModelLoader.load(descriptor, {
+      adapterId, onProgress: (...args) => { if (current()) onProgress?.(...args); },
     });
-    try {
-      if (!managerPending) resolveManager();
-      if (version === this.serial) {
-        onProgress?.('加载贴图…', 90);
-        await waitModelTexturesReady(model, managerDone);
-      }
-    } catch (error) {
-      releaseObject(model);
-      throw error;
-    }
-    if (version !== this.serial) {
-      releaseObject(model);
+    if (!current()) {
+      asset.dispose();
       return false;
     }
 
+    this.asset = asset;
     this.preparing = true;
+    const model = asset.root;
     try {
-      this._setupModel(model, url, animate, { layerNames, materials, adapterId, showcasePose, showcaseCamera });
-      this.previewTextures = textures;
-      if (this.renderMode === 'toon' && rendererFor(adapterId).loadMaps) {
+      const clip = animate ? MotionLoader.embedded(asset, descriptor.clip_index) : null;
+      if (animate && !clip && !asset.profile.native) throw new Error('当前 FBX 中没有可播放的动画轨道。');
+      this._setupModel(clip, { layerNames, materials: descriptor.materials || {}, adapterId, showcasePose, showcaseCamera });
+      this.previewTextures = descriptor.textures || [];
+      if (this.renderMode === 'toon' && asset.profile.loadMaps) {
         onProgress?.('准备材质…', 94);
-        const current = () => version === this.serial;
         const upload = textureUploader(this.renderer, current);
         const maps = this.loadVisibleMaps(this.renderMode, upload);
         // 只预编译当前可见网格，着色程序链接与图集解码并行。不要改变骨架父子关系。
@@ -581,36 +566,29 @@ export class ModelViewer {
     return true;
   }
 
-  _setupModel(model, url, animate, { layerNames, materials, adapterId, showcasePose, showcaseCamera }) {
+  _setupModel(clip, { layerNames, materials, adapterId, showcasePose, showcaseCamera }) {
+    const { root: model, profile, meshes } = this.asset;
     this.model = model;
-    const profile = rendererFor(adapterId);
-    if (adapterId !== this.adapterId) {
+    this.meshItems = meshes;
+    if (adapterId !== this.adapterId || this.stageProfile !== profile) {
       this.adapterId = adapterId;
+      this.stageProfile = profile;
       if (this.backdropKey === 'stage') this.setBackdrop('stage', adapterId);
     }
 
-    const { collected, hasHighDetailBody } = collectMeshes(model, profile, materials);
     // 部分 UI 预制体只有话筒等道具，不能代替当前外观的角色模型。
-    if (showcasePose && !collected.some(n => n.isSkinnedMesh && !profile.isHelper(n)
-        && !isLodProxyMesh(n) && /body|face|hair|head|torso/i.test(n.name))) {
-      this.clear();
+    if (!profile.native && showcasePose && !meshes.some(({ node, isHelper, isLodProxy }) =>
+      node.isSkinnedMesh && !isHelper && !isLodProxy && /body|face|hair|head|torso/i.test(node.name))) {
       throw new Error('展示模型没有可用的人物网格。');
     }
-    this.lodOnlyWarning = !hasHighDetailBody && collected.some(node => isLodProxyMesh(node));
-
-    // 默认仅关闭辅助投影/遮罩网格与低模代理，其余本体部件全部原生展示
-    let meshIndex = 0;
+    this.lodOnlyWarning = meshes.some(item => item.isLodProxy && item.defaultVisible);
     const overlays = new Map();
-    for (const node of collected) {
-      const helper = profile.isHelper(node, materials);
-      const lodProxy = isLodProxyMesh(node);
-      const defaultVisible = helper ? false : (lodProxy ? !hasHighDetailBody : true);
-      node.visible = defaultVisible;
+    for (const item of meshes) {
+      const { node, isHelper: helper, isLodProxy: lodProxy } = item;
       const overlay = profile.overlayMaterials?.(node.material, node.name, materials);
       if (overlay) overlays.set(node, overlay);
-      const rawMat = previewMaterial(profile, node, helper, materials, false, overlay);
-      const toonMat = previewMaterial(profile, node, helper, materials, true, overlay);
-
+      const rawMat = profile.native ? node.material : previewMaterial(profile, node, helper, materials, false, overlay);
+      const toonMat = profile.native ? rawMat : previewMaterial(profile, node, helper, materials, true, overlay);
       this.rawMaterials.set(node, rawMat);
       this.toonMaterials.set(node, toonMat);
       node.material = this.renderMode === 'toon'
@@ -619,23 +597,14 @@ export class ModelViewer {
           ? this.clayMaterial
           : (this.renderMode === 'wireframe' ? this.wireMaterial : rawMat));
 
-      const name = node.name || `Mesh_${meshIndex + 1}`;
-      this.meshItems.push({
-        index: meshIndex++,
-        node,
-        name,
-        layer: classifyMeshLayer(name, helper, lodProxy),
-        collectionId: 'col:main',
-        collectionLabel: '主体模型',
+      item.name ||= `Mesh_${item.index + 1}`;
+      Object.assign(item, {
+        layer: profile.native ? '网格' : classifyMeshLayer(item.name, helper, lodProxy),
         basePosition: node.position.clone(),
         baseQuaternion: node.quaternion.clone(),
         baseScale: node.scale.clone(),
         userOffset: new THREE.Vector3(),
         transformed: false,
-        visible: node.visible,
-        defaultVisible,
-        isHelper: helper,
-        isLodProxy: lodProxy,
         triangles: countTriangles(node.geometry),
       });
     }
@@ -644,20 +613,19 @@ export class ModelViewer {
     this.stageAlignGroup.position.set(0, 0, 0);
     this.stageAlignGroup.quaternion.identity();
     this.stageAlignGroup.scale.set(1, 1, 1);
-    this.stageAlignGroup.add(model);
-    bindPreviewMeshes(model, profile.rig);
-    alignModelInStage(model, this.stageAlignGroup);
-    this.collections = buildMeshCollections(this.meshItems, model, profile, layerNames);
-    this.rigBindings = indexRigBindings(model, this.meshItems, profile.rig);
-    const toon = node => this.toonMaterials.get(node);
-    this.rigHeads = bindRig(model, this.meshItems, profile, toon);
-    this.surfacePass = profile.createSurfacePass?.(this.meshItems, this.rigHeads, toon);
-    for (const [key, head] of this.rigHeads) {
-      const eyes = (profile.rig || defaultRig).findEyes(model, key, head);
-      if (eyes) this.eyePairs.set(key, eyes);
+    this.collections = ModelLoader.mount(this.asset, this.stageAlignGroup, layerNames);
+    if (!profile.native) {
+      this.rigBindings = indexRigBindings(model, this.meshItems, profile.rig);
+      const toon = node => this.toonMaterials.get(node);
+      this.rigHeads = bindRig(model, this.meshItems, profile, toon);
+      this.surfacePass = profile.createSurfacePass?.(this.meshItems, this.rigHeads, toon);
+      for (const [key, head] of this.rigHeads) {
+        const eyes = (profile.rig || defaultRig).findEyes(model, key, head);
+        if (eyes) this.eyePairs.set(key, eyes);
+      }
     }
 
-    const { box } = computeBodyBounds(model);
+    const { box } = computeBodyBounds(model, profile.native);
     const height = Math.max(box.getSize(new THREE.Vector3()).y, 0.5);
     const primaryHead = this.rigHeads.get(profile.roots[0]);
     const headHeight = primaryHead?.getWorldPosition(this.tmpRootPos).y;
@@ -670,7 +638,7 @@ export class ModelViewer {
       if (overlayMat) {
         this.materialOverlays.set(src, attachCloneOverlay(src, overlayMat, '__eye_shadow', 2));
       }
-      if (item.isHelper || item.isLodProxy) continue;
+      if (profile.native || item.isHelper || item.isLodProxy) continue;
 
       // 2) 白模+线框叠加层
       this.wireframeOverlays.set(src, attachCloneOverlay(src, this.clayWireMaterial, '__wire_overlay', 1));
@@ -685,18 +653,11 @@ export class ModelViewer {
     this.skeletonHelper.visible = this.showSkeleton;
     this.scene.add(this.skeletonHelper);
 
-    const clip = animate ? sanitizeMorphTracks(model.animations?.find(x => x.duration > 0 && x.tracks?.length)) : null;
-    if (animate && !clip) {
-      this.clear();
-      throw new Error('当前 FBX 中没有可播放的动画轨道。');
-    }
-
-    this.rootBone = findPrimaryRootBone(model, profile);
+    this.rootBone = profile.native ? null : findPrimaryRootBone(model, profile);
     this.rootOffsetGroup = this.rootBone?.parent?.userData?.isRigOffsetGroup ? this.rootBone.parent : null;
     this._captureRestPose();
     if (clip) {
       this._uiCam.inUpgradeView = Boolean(showcasePose);
-      this.motionCache.set(url, clip);
       this._activateClipDirect(clip);
     } else {
       this.mode = 'static';
@@ -704,10 +665,6 @@ export class ModelViewer {
       this._syncStowedMeshes();
     }
 
-    if (this.meshItems.length === 0) {
-      this.clear();
-      throw new Error('当前模型没有可显示的网格。');
-    }
     this.setCameraPreset('front');
     this._uiCam.profile = showcaseCamera;
     if (showcasePose) this._startShowcaseCamera(showcasePose);
@@ -720,7 +677,7 @@ export class ModelViewer {
 
   // 遮罩和法线只用于风格化渲染。打开隐藏图层时再补它独有的图集。
   loadVisibleMaps(mode = this.renderMode, upload = null) {
-    if (!this.model || mode !== 'toon' || !this.previewTextures.length) return;
+    if (!this.model || this.asset?.profile.native || mode !== 'toon' || !this.previewTextures.length) return;
     const profile = rendererFor(this.adapterId);
     if (!profile.loadMaps) return;
     const version = this.serial;
@@ -733,6 +690,7 @@ export class ModelViewer {
   }
 
   _syncStowedMeshes() {
+    if (this.asset?.profile.native) return;
     const profile = rendererFor(this.adapterId);
     const check = checkStage(profile, this.activeClipTrackRoots, this.rigHeads);
     if (syncStowedMeshes(this.model, this.meshItems, this.rigHeads, this.modelHeight, check, this.tmpRootPos, profile.rig)) {
@@ -775,7 +733,7 @@ export class ModelViewer {
       this.camera.aspect = width / height;
 
       if (!useCurrentCamera) {
-        const shot = computePortraitShot(this.model, width / height, 'side34');
+        const shot = computePortraitShot(this.model, width / height, 'side34', this.asset?.profile.native);
         this.camera.fov = 28;
         this.camera.position.copy(shot.position);
         this.camera.lookAt(shot.target);

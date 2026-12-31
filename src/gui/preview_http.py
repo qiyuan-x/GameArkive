@@ -6,6 +6,7 @@ import mimetypes
 import os
 import secrets
 import shutil
+import stat
 import threading
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +14,19 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 from core.contracts import IMAGE_EXT, scoped
+from core.fs_utils import _linked
+
+
+def _version(info):
+    if _linked(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("预览资源必须为独立普通文件。")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _stamp(path):
+    if path.resolve(strict=True) != path:
+        raise ValueError("预览资源路径被重定向。")
+    return _version(path.lstat())
 
 
 class _PreviewHTTPServer(ThreadingHTTPServer):
@@ -22,7 +36,7 @@ class _PreviewHTTPServer(ThreadingHTTPServer):
 
 
 class PreviewSite:
-    """本地回环 HTTP 服务，提供 web 静态资源及已注册的 FBX / 贴图 / 封面与 2D 图片。"""
+    """本地回环 HTTP 服务。每个令牌只授权当前版本的显式成员。"""
 
     def __init__(self, web_dir: Path | str):
         self.web = Path(web_dir).resolve()
@@ -52,35 +66,25 @@ class PreviewSite:
                             if not site._serving[self.lease]:
                                 del site._serving[self.lease]
 
-            def _lookup(self, files, token):
+            def _lookup(self, files, token, name):
                 with site.lock:
-                    path, version = files[token]
-                    self.lease = path
-                    site._serving[path] += 1
-                info = path.stat()
-                if (info.st_size, info.st_mtime_ns) != version:
+                    main, members = files[token]
+                    version = members[name]
+                    target = main.parent / name
+                    self.lease = target
+                    site._serving[target] += 1
+                if _stamp(main) != members[main.name] or (name != main.name and _stamp(target) != version):
                     raise ValueError("预览已更新")
-                return path
+                return target, version
 
             def _serve(self):
-                path = urlsplit(self.path).path
                 try:
-                    if path.startswith("/asset/"):
-                        _, _, token, filename = path.split("/", 3)
-                        main_file = self._lookup(site.assets, token)
-                        name = unquote(filename)
-                        if name == main_file.name:
-                            target = main_file
-                        elif Path(name).suffix.lower() in IMAGE_EXT and name == Path(name).name:
-                            target = scoped(main_file.parent.resolve(), name)
-                        else:
-                            raise ValueError("非法预览路径")
-                    elif path.startswith("/image/"):
-                        _, _, token, filename = path.split("/", 3)
-                        img_file = self._lookup(site.images, token)
-                        if unquote(filename) != img_file.name:
-                            raise ValueError("非法图片路径")
-                        target = img_file
+                    path = urlsplit(self.path).path
+                    version = None
+                    if path.startswith(("/asset/", "/image/")):
+                        _, kind, token, filename = path.split("/", 3)
+                        files = site.assets if kind == "asset" else site.images
+                        target, version = self._lookup(files, token, unquote(filename, errors="strict"))
                     else:
                         target = scoped(site.web, unquote(path.lstrip("/")) or "index.html")
                     if not target.is_file():
@@ -91,16 +95,25 @@ class PreviewSite:
                     return
 
                 with handle:
+                    try:
+                        info = os.fstat(handle.fileno())
+                        if version is not None and _version(info) != version:
+                            raise ValueError("预览已更新")
+                    except (ValueError, OSError):
+                        self.send_error(404)
+                        return
                     ext = target.suffix.lower()
                     if ext in (".js", ".mjs"):
                         media = "text/javascript; charset=utf-8"
                     elif ext == ".webp":
                         media = "image/webp"
+                    elif ext == ".glb":
+                        media = "model/gltf-binary"
                     else:
                         media = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
                     self.send_response(200)
                     self.send_header("Content-Type", media)
-                    self.send_header("Content-Length", str(os.fstat(handle.fileno()).st_size))
+                    self.send_header("Content-Length", str(info.st_size))
                     self.send_header("X-Content-Type-Options", "nosniff")
                     is_media = path.startswith(("/asset/", "/image/"))
                     self.send_header("Cache-Control", "private, no-cache" if is_media else "no-store")
@@ -134,33 +147,37 @@ class PreviewSite:
         self.server.shutdown()
         self.server.server_close()
 
-    def register(self, file_path: Path | str) -> tuple[str, str]:
-        resolved = Path(file_path).resolve(strict=True)
-        if resolved.suffix.lower() not in {".fbx", ".motion"}:
+    def register(self, file_path: Path | str, members=()) -> tuple[str, str]:
+        resolved = Path(file_path).absolute()
+        if resolved.suffix.lower() not in {".fbx", ".motion", ".glb"}:
             raise ValueError("仅支持预览模型和动作轨道。")
-        token = self._register(resolved, self.tokens, self.assets)
+        token = self._register(resolved, self.tokens, self.assets, members)
         return token, f"/asset/{token}/{quote(resolved.name)}"
 
     def register_image(self, img_path: Path | str, cache_bust: int | None = None) -> str:
-        resolved = Path(img_path).resolve(strict=True)
+        resolved = Path(img_path).absolute()
         if resolved.suffix.lower() not in IMAGE_EXT:
             raise ValueError("不支持的图片格式。")
         token = self._register(resolved, self.image_tokens, self.images)
         suffix = f"?v={cache_bust}" if cache_bust else ""
         return f"/image/{token}/{quote(resolved.name)}{suffix}"
 
-    def _register(self, path, tokens, files):
+    def _register(self, path, tokens, files, members=()):
         with self.lock:
-            info = path.stat()
-            version = info.st_size, info.st_mtime_ns
+            versions = {path.name: _stamp(path)}
+            for name in members:
+                if (path.suffix.lower() != ".fbx" or not isinstance(name, str)
+                        or name != Path(name).name or ":" in name or Path(name).suffix.lower() not in IMAGE_EXT):
+                    raise ValueError("非法贴图成员。")
+                versions[name] = _stamp(path.parent / name)
             old = tokens.get(path)
             if old:
-                if files[old][1] == version:
+                if files[old][1] == versions:
                     return old
                 del files[old]
             token = secrets.token_urlsafe(18)
             tokens[path] = token
-            files[token] = (path, version)
+            files[token] = (path, versions)
             return token
 
     def revoke_all(self) -> None:

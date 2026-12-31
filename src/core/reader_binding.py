@@ -112,6 +112,9 @@ class ReaderBinding:
         return folder, raw, entries, private
 
     def prepare_export(self, catalog, model, clip=None, aux_refs=(), *, operation, folder, include_expressions=False):
+        if (self.view_reader and "supported_formats" in catalog
+                and catalog["supported_formats"] != self.view_reader["supported_formats"]):
+            raise RuntimeError("STALE_GENERATION: 读取格式已变化，请刷新游戏库。")
         if (self.view_reader and catalog.get("reader_abi")
                 and catalog["reader_abi"] != self.view_reader["reader_abi"]):
             # 未经业务层重新绑定的旧快照不能给新内核的输出打上旧缓存键。

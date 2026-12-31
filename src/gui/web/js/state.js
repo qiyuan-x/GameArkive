@@ -1,6 +1,6 @@
 /** 精简后的全局前端状态。 */
 
-export const LAYER_ORDER = ['头部与面部', '头发', '身体与服饰', '武器与挂件', '其他部件', '低模与代理', '辅助网格'];
+export const LAYER_ORDER = ['网格', '头部与面部', '头发', '身体与服饰', '武器与挂件', '其他部件', '低模与代理', '辅助网格'];
 
 export const state = {
   view: 'browser', // 'browser' | 'studio'
@@ -24,6 +24,7 @@ export const state = {
   loadedModelId: null,
   action: null,
   shownActionId: null,
+  embeddedActions: null,
   actionGroup: '全部',
   actionScope: 'common', // 'common' | 'all'
   sceneKind: 'regular', // 'regular' | 'ui' | 'maincity'

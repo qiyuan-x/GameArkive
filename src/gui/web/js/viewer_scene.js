@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { MToonMaterial, MToonMaterialOutlineWidthMode } from '@pixiv/three-vrm-materials-mtoon';
 import { meshRig, prepareRig } from './rig_binding.mjs';
+import { checkTextures } from './formats.mjs';
 
 export const EMPTY_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
@@ -99,7 +100,7 @@ function wrapBoneOffsetGroup(model, bipName) {
 }
 
 export function buildMeshCollections(meshItems, model, profile, layerNames) {
-  for (const item of meshItems) item.ownerRig = item.bipPrefix = meshRig(item.node, profile.rig);
+  for (const item of meshItems) item.ownerRig = item.bipPrefix = profile.native ? '' : meshRig(item.node, profile.rig);
   const groups = profile.collections?.(meshItems, layerNames) || [];
   const distinctBips = new Set(meshItems.map(m => m.bipPrefix).filter(Boolean));
 
@@ -198,12 +199,20 @@ export function encodeCanvasImage(canvas) {
   return canvas.toDataURL('image/png');
 }
 
-export function createSafeLoadingManager() {
+export function createSafeLoadingManager(main, textures = []) {
   const manager = new THREE.LoadingManager();
+  const base = main.slice(0, main.lastIndexOf('/') + 1);
+  const members = new Map();
+  checkTextures(textures);
+  for (const { name, url } of textures) {
+    if (!url.startsWith(base)) continue;
+    members.set(base + name, url);
+    members.set(url, url);
+  }
   manager.setURLModifier(url => {
-    if (/^(blob:|data:)/.test(url)) return url;
-    const resolved = new URL(url, window.location.href);
-    return resolved.origin === window.location.origin ? resolved.href : EMPTY_IMAGE;
+    if (url === main || url.startsWith('blob:' + window.location.origin + '/')
+        || /^data:image\/(?:png|jpe?g|gif|bmp|webp);base64,/i.test(url)) return url;
+    return members.get(url) || EMPTY_IMAGE;
   });
   return manager;
 }
@@ -304,7 +313,7 @@ export function collectMeshes(model, profile, materials) {
     collected.push(node);
   });
 
-  const hasHighDetailBody = collected.some(node => {
+  const hasHighDetailBody = !profile.native && collected.some(node => {
     if (profile.isHelper(node, materials) || isLodProxyMesh(node)) return false;
     return /(?:body|cloth|dress|hair|skirt|coat|torso)/i.test(node.name || '');
   });
@@ -329,6 +338,7 @@ export function checkStage(profile, driven, heads) {
 }
 
 export function loadSurfaceMaps(profile, items, materialsOf, textures, cache, current, upload) {
+  checkTextures(textures);
   const visible = items.filter(item => item.node.visible).map(item => materialsOf(item.node));
   return profile.loadMaps?.(visible, textures, cache, current, upload);
 }

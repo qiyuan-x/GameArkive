@@ -7,6 +7,7 @@
 
 import { api } from './api.js';
 import { state } from './state.js';
+import { assetName } from './formats.mjs';
 
 const MAX_EXTRACT_CONCURRENCY = 1;
 const RENDERER_IDLE_DISPOSE_MS = 15000;
@@ -15,8 +16,9 @@ const BATCH_POLITE_DELAY_MS = 140;
 export function degradedPreview(result) {
   const status = result?.status || {};
   return Boolean(result?.degraded || result?.diagnostics?.unresolved_refs ||
-    ['none', 'unresolved', 'partial'].includes(status.material) ||
-    ['none', 'missing', 'partial'].includes(status.texture));
+    ['unresolved', 'partial'].includes(status.material) ||
+    ['missing', 'partial'].includes(status.texture) ||
+    (result?.format !== 'glb' && (status.material === 'none' || status.texture === 'none')));
 }
 
 class ParallelThumbRefresher {
@@ -248,7 +250,15 @@ class ParallelThumbRefresher {
       if (epoch !== this.epoch) return;
       const res = await api('model_textures', item.id, item.default_model_id);
       if (res.error) throw new Error(res.error);
-      if (res.textures?.length) preview.textures = res.textures;
+      // 补图可能轮换令牌。仅当主文件相同才换掉待渲染的动作模型。
+      if (res.url && assetName(res.url) === assetName(preview.url)) {
+        preview.url = res.url;
+        preview.textures = res.textures;
+      } else if (res.textures?.length) {
+        const maps = new Map(preview.textures.map(t => [t.name, t]));
+        for (const tex of res.textures) if (!available.has(tex.name)) maps.set(tex.name, tex);
+        preview.textures = Array.from(maps.values());
+      }
       if (res.status) preview.status = res.status;
       if (res.diagnostics) preview.diagnostics = res.diagnostics;
       preview.degraded = res.degraded ?? preview.degraded;
@@ -314,9 +324,7 @@ class ParallelThumbRefresher {
                 if (myEpoch !== this.epoch) return null;
                 if (this._paused || version !== this._pauseVersion) continue;
                 try {
-                  const result = await renderer.renderSidePortrait(preview.url, shaderMode, {
-                    materials: preview.materials,
-                    textures: preview.textures,
+                  const result = await renderer.renderSidePortrait(preview, shaderMode, {
                     adapterId: state.config?.adapter,
                   });
                   if (version === this._pauseVersion) return result;

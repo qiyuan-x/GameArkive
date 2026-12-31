@@ -4,7 +4,9 @@ import * as hsr from './hsr/renderer.mjs';
 import * as zzz from './zzz/renderer.mjs';
 
 const renderers = new Map([['generic_unity', unity], ['hsr', hsr], ['zzz', zzz]]);
+const neutral = { native: true, roots: [], isHelper: () => false };
 
-export function rendererFor(adapterId) {
-  return renderers.get(adapterId) || unity;
+export function rendererFor(adapterId, format) {
+  if (format === 'glb') return neutral;
+  return renderers.get(adapterId) || (format === 'fbx' ? unity : neutral);
 }

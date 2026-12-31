@@ -2,6 +2,7 @@ import { $, btn, el, formatBytes } from './api.js';
 import { actionTitle } from './games/catalogs.mjs';
 import { LAYER_ORDER, state } from './state.js';
 import { openTexLightbox } from './lightbox.js';
+import { drawExportMenu } from './studio_export.js';
 
 const EYE_ON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.8"/></svg>';
 const EYE_OFF_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 10.6a2.5 2.5 0 0 0 3.4 3.4"/><path d="M9.9 5.2A10.6 10.6 0 0 1 12 5c6.5 0 10 7 10 7a17.5 17.5 0 0 1-3.2 4.3"/><path d="M6.6 6.6A17.7 17.7 0 0 0 2 12s3.5 7 10 7a9.9 9.9 0 0 0 4.2-.9"/></svg>';
@@ -108,6 +109,7 @@ export function createStudioPanels(studio) {
   let phaseIdleId = '';
 
   function actionsForCurrentModel() {
+    if (state.embeddedActions) return state.embeddedActions;
     const all = (state.entity?.actions || []).filter(a => roleOf(a) !== 'showcase_transition');
     const model = state.model;
     if (!model) return all;
@@ -123,6 +125,7 @@ export function createStudioPanels(studio) {
   }
 
   function pickIdleActionForModel(model) {
+    if (state.embeddedActions) return state.embeddedActions[0];
     if (!model || (model.static_only ?? model.is_weapon) || !state.entity) return null;
     const targetId = phaseIdleId || (model.idle_action_id ?? state.entity.idle_action_id);
     return state.entity.actions?.find(a => a.id === targetId) || null;
@@ -457,7 +460,7 @@ export function createStudioPanels(studio) {
     if (!items.length) {
       const emptyMsg = state.textureTab === 'other' && studio.texFillPending
         ? '后台补全法线与遮罩贴图中…'
-        : (allItems.length ? '该分类暂无贴图' : '暂无贴图');
+        : (allItems.length ? '该分类暂无贴图' : (state.embeddedActions ? '暂无独立贴图' : '暂无贴图'));
       grid.replaceChildren(el('p', 'muted', emptyMsg));
       return;
     }
@@ -477,7 +480,8 @@ export function createStudioPanels(studio) {
   }
 
   function drawTransport(status) {
-    const hasActions = (state.entity?.actions?.length || 0) > 0 && !(state.model?.static_only ?? state.model?.is_weapon);
+    const hasActions = state.embeddedActions ? state.embeddedActions.length > 0
+      : (state.entity?.actions?.length || 0) > 0 && !(state.model?.static_only ?? state.model?.is_weapon);
     const activeMotion = !state.changing && state.shownActionId && state.shownActionId === state.action?.id && studio.viewer?.mode === 'motion';
     const current = activeMotion ? (status || studio.viewer) : null;
 
@@ -492,10 +496,9 @@ export function createStudioPanels(studio) {
     $('next-frame').disabled = !activeMotion;
     $('timeline').disabled = !activeMotion;
     $('speed').disabled = !activeMotion;
-    $('toggle-inplace').disabled = !activeMotion || state.showcaseMode;
-    $('export-action-fbx').disabled = !activeMotion || state.exporting;
-    $('export-model-fbx').disabled = state.changing || state.exporting || !state.model;
-    $('export-all-tex').disabled = state.changing || state.exporting || !state.loadedModelId;
+    $('toggle-inplace').hidden = Boolean(state.embeddedActions);
+    $('toggle-inplace').disabled = !activeMotion || state.showcaseMode || Boolean(state.embeddedActions);
+    drawExportMenu(activeMotion);
 
     const timeline = $('timeline');
     timeline.max = current?.duration || 0;

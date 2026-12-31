@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 import tempfile
 import threading
 from collections.abc import Callable
@@ -56,7 +57,10 @@ class PreviewCache:
     def texture_manifest(fbx: Path) -> dict | None:
         """只信任对应这个 FBX 的材质清单，旧缓存缺失时可按需重建。"""
         try:
-            data = read_json(fbx.with_suffix(".textures.json"))
+            path = fbx.with_suffix(".textures.json")
+            if is_reparse(path) or path.stat().st_nlink != 1:
+                return None
+            data = read_json(path)
             names = data["diffuse_files"]
             if data["fbx_stamp"] == stamp(fbx) and isinstance(names, list) and all(
                 isinstance(name, str) and Path(name).name == name and name not in ("", ".", "..")
@@ -73,7 +77,7 @@ class PreviewCache:
         manifest = cls.texture_manifest(fbx) or {}
         status = dict(manifest.get("status", {}))
         diagnostics = dict(manifest.get("diagnostics", {}))
-        terminal = {} if manifest.get("anim_only") else cls.texture_terminal(
+        terminal = {} if manifest.get("anim_only") or manifest.get("format") == "glb" else cls.texture_terminal(
             fbx.parent, manifest.get("revision", ""), manifest.get("material_version", 0))
         for key in ("material", "texture"):
             if key in terminal.get("extraction", {}):
@@ -117,7 +121,7 @@ class PreviewCache:
         non_diffuse_patterns: tuple[str, ...] = (),
         motion_only: bool = False,
         include_expressions: bool = False,
-        *, aux_cabs=None,
+        *, aux_cabs=None, model_format=None,
     ) -> Path:
         if aux_cabs is not None:  # 兼容旧调用方的命名参数。
             aux_refs = aux_cabs
@@ -132,10 +136,14 @@ class PreviewCache:
                   if base_clip else [])
         layers.extend({"role": "extra", "ref": store.reference(row)} for row in extras)
         operation = "motion" if anim_only else "model"
-        identity = store.owner(catalog, model)
+        intent = "export" if require_manifest or (anim_only and not motion_only) else "preview"
+        fmt = store.select_format(store.supported_formats(catalog), operation, model_format, export=intent == "export")
+        identity = store.owner(catalog, model, fmt=None if anim_only else fmt)
         if anim_only:
-            identity.update(kind="motion", abi=store.abi(catalog, "model", "motion"),
-                            format="grm1" if motion_only else "fbx-animation")
+            identity.update(kind="motion", abi=store.abi(catalog, "model", "motion"), format=fmt)
+        if fmt == "glb":
+            # 自包含模型不需要补齐 Unity 外部贴图。
+            all_textures = False
         folder = self._artifact_dir(identity)
         game_path, reader_file, profile, private = self.prepare_export(
             catalog, model, clip, aux_refs, operation=operation, folder=folder,
@@ -149,9 +157,7 @@ class PreviewCache:
         options = dict(material_version=material_version, texture_slots=texture_slots,
                        material_properties=material_properties, diffuse_slots=diffuse_slots,
                        non_diffuse_patterns=non_diffuse_patterns)
-        fmt = identity["format"]
         extension = {"fbx": "fbx", "glb": "glb", "grm1": "motion", "fbx-animation": "fbx"}[fmt]
-        intent = "export" if require_manifest or (anim_only and not motion_only) else "preview"
         key = store.digest((
             identity, operation, fmt, intent, options if not anim_only else None, model.get("rig_id"),
             model.get("static_mesh"), model.get("skip_external_shaders"), aux_refs,
@@ -165,6 +171,14 @@ class PreviewCache:
         def usable(path: Path) -> bool:
             if not path.is_file():
                 return False
+            if fmt == "glb":
+                with path.open("rb") as stream:
+                    header = stream.read(20)
+                if len(header) != 20:
+                    return False
+                magic, version, size, length, kind = struct.unpack("<4sIII4s", header)
+                return (magic == b"glTF" and version == 2 and size == path.stat().st_size
+                        and kind == b"JSON" and 0 < length <= size - 20 and length % 4 == 0)
             if not motion_only:
                 return path.stat().st_size > 128
             with path.open('rb') as stream:
@@ -178,7 +192,8 @@ class PreviewCache:
         with key_lock:
             if not force_refresh and store.valid_batch(folder, target_fbx.name, key) and usable(target_fbx):
                 manifest = self.texture_manifest(target_fbx)
-                current = (manifest is not None and "status" in manifest and "diagnostics" in manifest
+                current = (manifest is not None and manifest.get("format") == fmt
+                           and "status" in manifest and "diagnostics" in manifest
                            and (not requires_base or manifest["status"].get("binding") == "ok")
                            and manifest.get("revision") == catalog.get("revision", "")
                            and (anim_only or manifest.get("material_version") == material_version)
@@ -249,7 +264,7 @@ class PreviewCache:
                     companions = [manifest.name] + ([shape] if shape else [])
                     batches = [store.batch(output, target_fbx.name, key, operation, textures=textures,
                                            companions=companions, shared=[shape] if shape else [], artifact=artifact)]
-                    if (not anim_only and status.get("material") in ("none", "unresolved")
+                    if (fmt == "fbx" and status.get("material") in ("none", "unresolved")
                             and diagnostics.get("materials") == 0):
                         batches.append(self._stage_terminal(output, catalog, model, options, result, [],
                                                             aux_refs=aux_refs, missing=missing))
@@ -307,7 +322,9 @@ class PreviewCache:
         if folder.is_relative_to(self.libraries_root):
             # 已管理产物只展示、导出已登记的贴图。用户自选的离线样例没有读取器清单。
             records = {}
-            for group in store.manifest(folder).get("artifacts", {}).values():
+            for name, group in store.manifest(folder).get("artifacts", {}).items():
+                if name != fbx_path.name and group["role"] != "textures":
+                    continue
                 names = set(group["textures"])
                 records.update({row["path"]: row for row in group["files"] if row["path"] in names})
             try:

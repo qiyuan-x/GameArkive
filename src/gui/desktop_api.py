@@ -7,6 +7,7 @@ import subprocess
 from functools import wraps
 from pathlib import Path
 
+from core.artifact_store import select_format, supported_formats
 from core.library_service import LibraryService
 from .preview_http import PreviewSite
 
@@ -170,26 +171,47 @@ class Api:
 
     @_kernel_task
     def entity_detail(self, entity_id):
-        return self._library.entity_detail(entity_id)
+        return {**self._library.entity_detail(entity_id),
+                "supported_formats": self._library.supported_formats(entity_id)}
+
+    def _register_model(self, file, textures):
+        if not file.is_relative_to(self._library.bridge.libraries_root):
+            # 本地 FBX 样例无受管产物清单，HTTP 仅开放材质清单明确引用的图片。
+            manifest = self._library.bridge.texture_manifest(file) or {}
+            names = set(manifest.get("diffuse_files", ()))
+            for material in manifest.get("materials", {}).values():
+                names.update(slot["file"] for slot in material.get("_slots", {}).values() if "file" in slot)
+            textures = [tex for tex in textures if tex["name"] in names]
+        token, url = self._site.register(file, members=[tex["name"] for tex in textures])
+        return url, [{**tex, "url": self._site.texture_url(token, tex["name"])} for tex in textures]
 
     @_kernel_task
     def preview(self, entity_id, model_id=None, action_id=None, all_textures=False, force_refresh=False, background=False):
         with self._library._asset_lock:
             context = self._library.thumb_context(entity_id, model_id)
-            fbx_file, action_name, textures = self._library.preview(
+            formats = self._library.supported_formats(entity_id)
+            fmt = select_format(formats, "model")
+            file, action_name, textures = self._library.preview(
                 entity_id, model_id, action_id, all_textures=bool(all_textures),
                 force_refresh=bool(force_refresh), background=bool(background),
             )
-            token, fbx_url = self._site.register(fbx_file)
-        tex_items = [{**tex, "url": self._site.texture_url(token, tex["name"])} for tex in textures]
-        manifest = self._library.bridge.texture_manifest(fbx_file) or {}
-        complete, pending = self._library.bridge.full_textures_state(
-            fbx_file.parent, manifest.get("revision", ""), manifest.get("material_version", 0))
-        error = self._library.bridge.texture_error(fbx_file.parent)
+            url, tex_items = self._register_model(file, textures)
+            embedded = {}
+            if fmt == "glb":
+                if action_id:
+                    action = self._library._get(entity_id).actions[action_id]
+                    if "clip_index" in action:
+                        embedded["clip_index"] = action["clip_index"]
+                complete, pending, error = True, False, ""
+            else:
+                manifest = self._library.bridge.texture_manifest(file) or {}
+                complete, pending = self._library.bridge.full_textures_state(
+                    file.parent, manifest.get("revision", ""), manifest.get("material_version", 0))
+                error = self._library.bridge.texture_error(file.parent)
         return {
-            "url": fbx_url,
+            "url": url, "format": fmt, "supported_formats": formats, **embedded,
             "thumb_context": context,
-            **self._library.bridge.extraction_info(fbx_file),
+            **self._library.bridge.extraction_info(file),
             "action": action_name,
             "textures": tex_items,
             "has_textures": len(tex_items) > 0,
@@ -200,12 +222,13 @@ class Api:
 
     @_kernel_task
     def model_textures(self, entity_id, model_id=None):
-        fbx_file, textures, complete, pending = self._library.model_textures(entity_id, model_id)
-        if fbx_file is None:
-            return {"textures": [], "complete": complete, "pending": pending, "status": {}, "diagnostics": {}}
-        token, _ = self._site.register(fbx_file)
-        tex_items = [{**tex, "url": self._site.texture_url(token, tex["name"])} for tex in textures]
+        with self._library._asset_lock:
+            fbx_file, textures, complete, pending = self._library.model_textures(entity_id, model_id)
+            if fbx_file is None:
+                return {"textures": [], "complete": complete, "pending": pending, "status": {}, "diagnostics": {}}
+            url, tex_items = self._register_model(fbx_file, textures)
         return {
+            "url": url,
             "textures": tex_items,
             "complete": complete,
             "pending": pending,
@@ -215,14 +238,16 @@ class Api:
 
     @_kernel_task
     def preview_animation(self, entity_id, model_id, action_id, background=False, include_expressions=False):
-        file, action_name, _ = self._library.preview(
-            entity_id, model_id, action_id,
-            background=bool(background),
-            motion_only=True,
-            include_expressions=bool(include_expressions),
-        )
-        _, url = self._site.register(file)
-        return {"url": url, "action": action_name, **self._library.bridge.extraction_info(file)}
+        with self._library._asset_lock:
+            file, action_name, _ = self._library.preview(
+                entity_id, model_id, action_id,
+                background=bool(background),
+                motion_only=True,
+                include_expressions=bool(include_expressions),
+            )
+            fmt = "fbx" if self._library._get(entity_id).sample else "grm1"
+            _, url = self._site.register(file)
+        return {"url": url, "format": fmt, "action": action_name, **self._library.bridge.extraction_info(file)}
 
     @_kernel_task
     def preview_companion_idle(self, entity_id, model_id, companion_code, background=False, match_action_name=""):
@@ -240,6 +265,7 @@ class Api:
         return {
             "found": True,
             "url": fbx_url,
+            "format": "grm1",
             "action": action_name,
         }
 
@@ -280,28 +306,29 @@ class Api:
             "name": item["name"],
             "raw_name": item.get("raw_name", ""),
             "group": item["group"],
+            "can_export": item.get("can_export", False),
             "bytes": png_path.stat().st_size,
             "url": self._site.register_image(png_path),
         }
 
     @_kernel_task
     def export_fbx(self, entity_id, model_id, action_id=None, target_dir=None, prompt_folder=True, anim_only=False):
+        return self.export_model(entity_id, model_id, "fbx-animation" if anim_only else "fbx",
+                                 action_id, target_dir, prompt_folder)
+
+    @_kernel_task
+    def export_model(self, entity_id, model_id, fmt, action_id=None, target_dir=None, prompt_folder=True):
+        self._library.export_format(entity_id, fmt)
         dest = self._resolve_export_target(target_dir, bool(prompt_folder))
         if not dest:
             return {"cancelled": True}
-        res = self._library.export_fbx(
-            entity_id,
-            model_id,
-            dest,
-            action_id=action_id,
-            include_textures=not bool(anim_only),
-            anim_only=bool(anim_only),
-        )
+        res = self._library.export_model(entity_id, model_id, fmt, dest, action_id)
         self._remember_reveal_root(res["export_root"])
         return res
 
     @_kernel_task
     def export_textures(self, entity_id, model_id, filename=None, target_dir=None, prompt_folder=True):
+        select_format(self._library.supported_formats(entity_id), "textures", export=True)
         dest = self._resolve_export_target(target_dir, bool(prompt_folder))
         if not dest:
             return {"cancelled": True}
@@ -311,6 +338,8 @@ class Api:
 
     @_kernel_task
     def export_media(self, media_id, target_dir=None, prompt_folder=True, library_id=None):
+        catalog, _ = self._library._resolve_media(media_id, library_id)
+        select_format(supported_formats(catalog), "image", export=True)
         dest = self._resolve_export_target(target_dir, bool(prompt_folder))
         if not dest:
             return {"cancelled": True}

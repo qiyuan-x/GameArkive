@@ -1,28 +1,8 @@
 import * as THREE from 'three';
-import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import { defaultRig, applyRigVisibility, overlayTracks } from './rig_binding.mjs';
-import { decodeMotion } from './preview_motion.mjs';
+import { MotionLoader } from './model_loaders.js';
 import { rendererFor } from './games/renderers.mjs';
-import {
-  EMPTY_IMAGE, releaseObject, findPrimaryRootBone, createSafeLoadingManager,
-} from './viewer_scene.js';
-
-/**
- * Unity 的 SkinnedMeshRenderer 会将负值 BlendShape 权重钳位为 0（用于成对反向通道，如 Mth_L_In=+63 / Mth_L_Out=-63）；
- * Three.js FBXLoader 默认不钳位负值，会导致反向通道叠加变形、五官挤成一团。此处还原 Unity 语义将权重限制在 [0, 1]。
- */
-export function sanitizeMorphTracks(clip) {
-  if (!clip?.tracks?.length) return clip;
-  for (const track of clip.tracks) {
-    if (!track?.name?.includes('.morphTargetInfluences[') || !track.values) continue;
-    const vals = track.values;
-    for (let i = 0; i < vals.length; i++) {
-      if (vals[i] < 0) vals[i] = 0;
-      else if (vals[i] > 1) vals[i] = 1;
-    }
-  }
-  return clip;
-}
+import { findPrimaryRootBone } from './viewer_scene.js';
 
 function isAncestorNode(candidate, descendant) {
   let cur = descendant;
@@ -80,6 +60,7 @@ export class ViewerMotion {
   }
 
   _syncClipRigs(clip) {
+    if (this.asset?.profile.native) return;
     this.activeClipTrackRoots = (rendererFor(this.adapterId).rig || defaultRig).drivenRigs(clip);
     if (this.rigHeads.size > 1) {
       const primary = this.collections.find(c => c.bipName && this.activeClipTrackRoots.has(c.bipName));
@@ -104,30 +85,17 @@ export class ViewerMotion {
     return out;
   }
 
-  async _loadMotion(url, isCurrent) {
-    if (!url) return null;
-    const cached = this.motionCache.get(url);
-    if (cached) {
-      this.motionCache.delete(url);
-      this.motionCache.set(url, cached);
-      return cached;
-    }
-    const bytes = await new THREE.FileLoader(createSafeLoadingManager()).setResponseType('arraybuffer').loadAsync(url);
-    if (!isCurrent()) return null;
-    let clip;
-    if (url.endsWith('.motion')) {
-      clip = decodeMotion(bytes, this.model);
-    } else {
-      // 本地样例仍然使用 FBX。
-      const manager = new THREE.LoadingManager().setURLModifier(() => EMPTY_IMAGE);
-      const obj = new FBXLoader(manager).parse(bytes, '');
-      clip = sanitizeMorphTracks(obj.animations?.find(x => x.duration > 0 && x.tracks?.length));
-      releaseObject(obj);
-    }
-    if (!clip || clip.duration <= 0) return null;
-    // 常规动作、转场和展示循环均按当前模型复用，换模型时 clear() 统一释放。
+  async _loadMotion(descriptor, isCurrent) {
+    if (!descriptor) return null;
+    if (descriptor.format === 'glb') return MotionLoader.load(descriptor, this.asset);
+    // 缓存仅属于当前模型，令牌随内核代次和产物版本变更。
+    const key = descriptor.format + ':' + descriptor.url;
+    let clip = this.motionCache.get(key);
+    if (clip) this.motionCache.delete(key);
+    else clip = await MotionLoader.load(descriptor, this.asset);
+    if (!isCurrent() || !clip || clip.duration <= 0) return null;
     if (this.motionCache.size >= 16) this.motionCache.delete(this.motionCache.keys().next().value);
-    this.motionCache.set(url, clip);
+    this.motionCache.set(key, clip);
     return clip;
   }
 
@@ -148,11 +116,11 @@ export class ViewerMotion {
     return true;
   }
 
-  async applyCompanionAnimation(animFbxUrl, layerKey, isCurrent = () => true) {
-    if (!this.model || !this.mixer) return false;
+  async applyCompanionAnimation(descriptor, layerKey, isCurrent = () => true) {
+    if (!this.model || !this.mixer || this.asset?.profile.native) return false;
     const main = this.action;
     const current = () => main === this.action && isCurrent();
-    const clip = await this._loadMotion(animFbxUrl, current);
+    const clip = await this._loadMotion(descriptor, current);
     if (!current() || !this._bindOverlay(layerKey, clip)) return false;
     this.mixer.setTime(this.time);
     this._applyInPlaceLock();
@@ -190,11 +158,11 @@ export class ViewerMotion {
     this.playing = true;
   }
 
-  async applyAnimation(animFbxUrl, isCurrent = () => true) {
+  async applyAnimation(descriptor, isCurrent = () => true) {
     if (!this.model) return false;
     const version = this.serial;
     const current = () => version === this.serial && isCurrent();
-    const clip = await this._loadMotion(animFbxUrl, current);
+    const clip = await this._loadMotion(descriptor, current);
     if (!current()) return false;
     if (!clip) {
       throw new Error('所选动作没有可用骨骼轨道。');
@@ -214,8 +182,8 @@ export class ViewerMotion {
    * 独立养成展示台状态切换：先播放一次过渡动作（若有）并推拉镜头至目标机位，结束时无缝接入目标循环待机。
    */
   async playShowcaseSequence({
-    transUrl = '',
-    loopUrl = '',
+    transition,
+    loop,
     companionTransUrls = [],
     companionLoopUrls = [],
     fromTab = '',
@@ -225,21 +193,21 @@ export class ViewerMotion {
     isCurrent = () => true,
     onLoopStart = null,
   } = {}) {
-    if (!this.model || !loopUrl) return false;
+    if (!this.model || !loop || this.asset?.profile.native) return false;
     const version = this.serial;
     const current = () => version === this.serial && isCurrent();
-    const loadClip = url => this._loadMotion(url, current);
+    const loadClip = descriptor => this._loadMotion(descriptor, current);
     const loadCompanionList = list => Promise.all(
       (list || []).filter(item => item?.url && item?.key).map(async item => ({
         key: item.key,
-        clip: await loadClip(item.url).catch(() => null),
+        clip: await loadClip(item).catch(() => null),
       })),
     );
 
-    const needTrans = Boolean(transUrl && transUrl !== loopUrl);
+    const needTrans = Boolean(transition && transition.url !== loop.url);
     const [transClip, loopClip, compTrans, compLoop] = await Promise.all([
-      needTrans ? loadClip(transUrl).catch(() => null) : null,
-      loadClip(loopUrl),
+      needTrans ? loadClip(transition).catch(() => null) : null,
+      loadClip(loop),
       needTrans ? loadCompanionList(companionTransUrls) : Promise.resolve([]),
       loadCompanionList(companionLoopUrls),
     ]);
@@ -279,7 +247,7 @@ export class ViewerMotion {
     this.inPlaceRootNode = null;
     this.inPlaceActive = false;
     // 展示动作使用统一的舞台坐标，锁定离场角色的位移会拖走整组。
-    if (this._uiCam.inUpgradeView || !this.model || !clip?.tracks?.length || !this.mixer) return;
+    if (this.asset?.profile.native || this._uiCam.inUpgradeView || !this.model || !clip?.tracks?.length || !this.mixer) return;
 
     const restCoords = new Map();
     const candidates = [];
