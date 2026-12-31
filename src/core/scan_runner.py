@@ -5,23 +5,26 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import tempfile
 import threading
 import time
-from collections import Counter, deque
-from contextlib import contextmanager
+from collections import deque
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+from games import unity_scan
+from .catalog import compatible, source_stamps, standard_candidate
+from .reader_protocol import verify_files
 from .contracts import read_json, stable_id, stamp, write_json
 from .engine_reader import EngineReader
 from .fs_utils import is_reparse
+from .index_store import IndexStore
 
 
 PROGRESS_RE = re.compile(rb"^PROGRESS\s+(\d+)/(\d+)\s+(\d+)")
 PHASE_RE = re.compile(rb"^PHASE\s+(\S+)")
 SCAN_SCHEMA = 2
-MESH_SCHEMA = 1
+MESH_SCHEMA = unity_scan.MESH_SCHEMA
 
 
 def _verify_removed(root: Path, source: str) -> None:
@@ -41,36 +44,6 @@ def _verify_removed(root: Path, source: str) -> None:
     except OSError as exc:
         raise RuntimeError(error) from exc
     raise RuntimeError(error)
-
-
-def _scan_outcomes(raw: dict, requested: list[str]) -> tuple[dict, set[str]]:
-    rows = raw.get("source_states")
-    if not isinstance(rows, list):
-        raise RuntimeError("SOURCE_INCOMPLETE: 缺少逐源状态，请重新编译 Bridge。")
-    counts = Counter(item["Source"].replace("\\", "/") for item in raw.get("AssetEntries", []))
-    outcomes = {}
-    failed = set()
-    for row in rows:
-        source = row["source"].replace("\\", "/")
-        status = row["status"]
-        if source in outcomes:
-            raise RuntimeError(f"SOURCE_INCOMPLETE: 重复的资源包状态：{source}")
-        row["source"] = source
-        outcomes[source] = row
-        if status in ("failed", "partial"):
-            failed.add(source)
-        elif (status != ("ok" if counts[source] else "ok_empty") or row.get("error")
-              or row.get("serialized_files", 0) <= 0 or row.get("matched") != counts[source]):
-            raise RuntimeError(f"SOURCE_INCOMPLETE: 资源包解析状态不一致：{source}")
-    reported = {s.replace("\\", "/") for s in raw.get("FailedSources", [])}
-    if outcomes.keys() != set(requested) or not reported.issubset(failed):
-        raise RuntimeError("SOURCE_INCOMPLETE: 扫描状态与请求或失败清单不一致。")
-    return outcomes, failed
-
-
-def _offset(value: str | int) -> str | int:
-    # 保留旧版安全范围内的数字；新协议和超出安全范围的旧数字都用十进制字符串。
-    return value if type(value) is int and abs(value) < 2**53 else str(int(value))
 
 
 def _recent_rate(samples: deque, now: float, done: int) -> float:
@@ -149,13 +122,16 @@ class ScanRunner:
             done, total = frame["done"], frame["total"]
             rate = _recent_rate(samples, time.monotonic(), done)
             self.progress = {
-                "phase": "reading", "done": done, "total": total, "matched": frame["matched"],
+                "phase": "reading", "done": done, "total": total, "matched": frame.get("matched", 0),
                 "rate": rate, "eta": int((total - done) / rate) if rate > 0 and total > done else 0,
             }
 
         def resolve():
             self.check_cancelled()
-            return self.kernel_handle()
+            handle = self.kernel_handle()
+            if handle.manifest_sha256 != self.view_reader["built_by"]["manifest_sha256"]:
+                raise RuntimeError("STALE_GENERATION: 扫描期间读取器已变化。")
+            return handle
 
         # 保留旧扫描桩的位置参数；子进程只接收协议字段。
         _, source, selection, out, spec, *delta = args
@@ -165,13 +141,20 @@ class ScanRunner:
                 raise RuntimeError("已取消扫描。")
             self._active_scan = reader
         try:
+            profile = read_json(spec)["game_type"]
+            if self.view_reader["engine"] != "unity":
+                probe = reader.probe(source, profile)
+                if probe["profile"] != profile or probe["confidence"] != "confirmed":
+                    raise RuntimeError("PROFILE_MISMATCH: 读取器未确认来源。")
             result = reader.index(
-                source, profile=read_json(spec)["game_type"], out=out, generation=self._scan_id,
+                source, profile=profile, out=out, generation=self._scan_id,
                 selection=str(selection), spec=str(spec), previous=str(delta[0]) if delta else None,
                 removed=str(delta[1]) if delta else None, on_progress=progress,
             )
             if Path(result["candidate"]) != cwd / "catalog.json":
-                raise RuntimeError("读取器未返回指定候选索引。")
+                if self.view_reader["engine"] == "unity":
+                    raise RuntimeError("读取器未返回指定候选索引。")
+                Path(result["candidate"]).replace(cwd / "catalog.json")
             write_json(log, {"status": result["status"], "diagnostics": result["diagnostics"]})
             return result
         finally:
@@ -181,13 +164,21 @@ class ScanRunner:
 
     @contextmanager
     def publish_catalog(self, library_id: str, staged: Path):
-        """整个目录一起切换；配置写入失败时还原旧清单、分组和 CABMap。"""
+        """目录整体切换；配置写入失败时还原清单、读模型和私有表。"""
         if not staged.is_dir():
             self._begin_publish()
             yield
             return
-        if not (staged / "catalog.json").is_file() or not (staged / "Maps/catalog.bin").is_file():
+        catalog = read_json(staged / "catalog.json")
+        if catalog.get("library_id") != library_id or catalog.get("catalog_schema") != 3:
             raise ValueError("扫描结果不完整。")
+        verify_files(staged, catalog["sidecars"])
+        cards = read_json(staged / "cards.json")
+        if (cards["source_stamp"] != stamp(staged / "catalog.json")
+                or cards["index_stamp"] != stamp(staged / "library_index.json")
+                or cards["catalog"]["library_id"] != library_id
+                or cards["catalog"]["revision"] != catalog["revision"]):
+            raise ValueError("候选读模型与清单不属于同一代。")
         live = self.library_catalog_dir(library_id)
         backup = live.with_name("catalog.previous")
         if backup.exists() and is_reparse(backup):
@@ -195,24 +186,22 @@ class ScanRunner:
         self.stop_library_jobs()
         self._begin_publish()
         live.parent.mkdir(parents=True, exist_ok=True)
-        if backup.is_dir():
-            if not live.is_dir():
-                backup.rename(live)
-            else:
-                shutil.rmtree(backup)
-        if live.is_dir():
-            live.rename(backup)
-        try:
-            staged.rename(live)
-            yield
-        except BaseException:
-            if live.is_dir():
-                live.rename(staged)
-            if backup.is_dir():
-                backup.rename(live)
-            raise
-        if backup.is_dir():
-            shutil.rmtree(backup, ignore_errors=True)
+        if backup.is_dir() and not live.is_dir():
+            backup.rename(live)
+        # 每次成功重命名才登记其反向操作。配置提交成功前不销毁上两代。
+        with tempfile.TemporaryDirectory(dir=live.parent, prefix="retire-", ignore_cleanup_errors=True) as tmp:
+            with ExitStack() as rollback:
+                if backup.is_dir():
+                    retired = Path(tmp) / "catalog"
+                    backup.rename(retired)
+                    rollback.callback(retired.rename, backup)
+                if live.is_dir():
+                    live.rename(backup)
+                    rollback.callback(backup.rename, live)
+                staged.rename(live)
+                rollback.callback(live.rename, staged)
+                yield
+                rollback.pop_all()
 
     def scan_with_adapter(
         self,
@@ -241,25 +230,32 @@ class ScanRunner:
             lib_id = self._safe_lib_id(library_id or stable_id((adapter.id, str(game_path).casefold())))
             folder = self.library_catalog_dir(lib_id)
             saved_catalog = folder / "catalog.json"
-            saved_cab = folder / "Maps" / "catalog.bin"
+            info = self.reader_metadata()
+            self.view_reader = info
+            if info["engine"] != adapter.engine:
+                raise RuntimeError("PROFILE_MISMATCH: 游戏适配器与读取器引擎不匹配。")
+            unity = adapter.engine == "unity"
 
             candidate = None
             if saved_catalog.is_file():
-                try:
-                    candidate = known if known and known.get("root") == str(game_path) and "entries" in known else read_json(saved_catalog)
-                except (OSError, ValueError):
-                    pass
+                candidate = read_json(saved_catalog)
+            if candidate and (candidate.get("root") != str(game_path) or candidate.get("adapter") != adapter.id
+                              or candidate.get("library_id", lib_id) != lib_id):
+                raise ValueError("已有清单与当前游戏库不匹配。")
             removed_rel = []
-            if candidate and candidate.get("root") == str(game_path) and candidate.get("adapter") == adapter.id:
-                removed_rel = [rel for rel in candidate.get("files", {}) if rel not in states]
+            if candidate:
+                old_files = source_stamps(candidate) if candidate.get("catalog_schema") == 3 else candidate.get("files", {})
+                removed_rel = [rel for rel in old_files if rel not in states]
                 for rel in removed_rel:
                     _verify_removed(game_path, rel)
-            upgrade = bool(candidate and candidate.get("scan_schema") != SCAN_SCHEMA)
+            upgrade = bool(candidate and (candidate.get("scan_schema") != SCAN_SCHEMA or candidate.get("catalog_schema") != 3))
+            if candidate and candidate.get("profile") == bridge_game_type:
+                uid = candidate["id"]
             if upgrade:
                 scopes_clean = adapter.scan_scopes_for(None)
             spec = adapter.build_scan_spec(scopes_clean, game_type=bridge_game_type)
             spec["game_type"] = bridge_game_type
-            rules_id = stable_id(json.dumps(spec, sort_keys=True))
+            rules_id = stable_id((salt, json.dumps(spec, sort_keys=True)))
             base_result = {
                 "id": uid,
                 "library_id": lib_id,
@@ -272,10 +268,11 @@ class ScanRunner:
             }
 
             cached = None
-            if (not upgrade and candidate and saved_cab.is_file()
-                    and candidate.get("root") == str(game_path) and candidate.get("id") == uid
+            if (not upgrade and candidate and compatible(candidate, info)
+                    and candidate.get("root") == str(game_path)
                     and candidate.get("profile") == bridge_game_type and candidate.get("adapter") == adapter.id
                     and candidate.get("library_id", lib_id) == lib_id and candidate.get("rules_id") == rules_id):
+                verify_files(folder, candidate["sidecars"])
                 cached = candidate
 
             self.check_cancelled()
@@ -283,16 +280,18 @@ class ScanRunner:
             scopes_covered = cached is not None and set(scopes_clean).issubset(cached_scopes)
 
             if cached is not None and scopes_covered:
-                old_files = cached.get("files", {})
                 retry = set(cached.get("failed_sources", []))
                 # 升级旧库时只复查含模型候选的包，复用动作、贴图和其他包的索引。
-                upgrade_mesh = cached.get("mesh_schema") != MESH_SCHEMA
+                upgrade_mesh = unity and cached.get("mesh_schema") != MESH_SCHEMA
                 if upgrade_mesh:
-                    retry.update(item["source"] for item in cached["entries"] if item["kind"] == "GameObject")
+                    model_units = {item["unit_ref"] for item in cached["entries"] if item["kind"] == "model"}
+                    retry.update(group["members"][0]["relative"] for group in cached["container_sets"]
+                                 if group["set_id"] in model_units)
                 if old_files == states and not retry and cached.get("version", "") == version:
                     return {**base_result, "count": len(cached.get("entries", [])), "cached": True, "incremental": False}
                 changed_rel = [rel for rel, st in states.items() if rel in retry or old_files.get(rel) != st]
-                use_incremental = (upgrade_mesh and len(changed_rel) < len(states)) or len(changed_rel) <= max(50, len(states) // 2)
+                use_incremental = unity and ((upgrade_mesh and len(changed_rel) < len(states))
+                                             or len(changed_rel) <= max(50, len(states) // 2))
                 scan_scopes = adapter.normalize_scopes(list(cached_scopes | set(scopes_clean)))
             else:
                 changed_rel = list(states.keys())
@@ -313,9 +312,7 @@ class ScanRunner:
 
                 bridge_args = ["index", game_path, listing, temp, spec_file]
                 if use_incremental:
-                    remove_file = temp / "removed.txt"
-                    remove_file.write_text("\n".join(removed_rel), "utf-8")
-                    bridge_args.extend([saved_cab, remove_file])
+                    bridge_args.extend(unity_scan.delta_inputs(folder, temp, removed_rel))
 
                 self.progress = {"phase": "reading", "done": 0, "total": len(to_scan_paths), "matched": 0, "rate": 0, "eta": 0}
                 self.check_cancelled()
@@ -327,144 +324,44 @@ class ScanRunner:
                     raise ValueError("读取器未生成资源清单。")
 
                 self.progress = {"phase": "grouping"}
-                raw_data = read_json(raw_out)
-                if raw_data.get("MeshSchema") != MESH_SCHEMA or raw_data.get("ScanSchema") != SCAN_SCHEMA:
-                    raise RuntimeError("读取器版本不匹配，请重新编译 Bridge 后更新游戏库。")
-                outcomes, failed = _scan_outcomes(raw_data, to_scan_rel)
-                if scan is not None:
-                    status = "ok" if not failed else "failed" if len(failed) == len(to_scan_rel) else "partial"
-                    if scan["status"] != status or sorted(scan["failed_sources"]) != sorted(failed):
-                        raise RuntimeError("SOURCE_INCOMPLETE: 读取器终态与候选索引不一致。")
-                complete = outcomes.keys() - failed
-                if failed and (len(failed) == len(to_scan_rel) or (saved_catalog.exists() and not use_incremental)):
-                    raise RuntimeError(f"{len(failed)} 个资源包无法读取，原索引未改动：{min(failed)}")
-                for source in failed:
-                    if cached and source in cached["files"]:
-                        states[source] = cached["files"][source]
-                    else:
-                        states.pop(source, None)
-
-                entries: dict[str, dict] = {}
-                aux_cabs: dict[str, list[dict]] = {}
-
-                if use_incremental and cached is not None:
-                    dirty = complete.union(removed_rel)
-                    for row in cached.get("source_states", []):
-                        if row["source"] in states:
-                            outcomes.setdefault(row["source"], row)
-                    for old_item in cached.get("entries", []):
-                        if old_item.get("source") not in dirty:
-                            entries[old_item["id"]] = old_item
-                    for aux_key, cab_list in cached.get("aux_cabs", {}).items():
-                        kept = [c for c in cab_list if c.get("source") not in dirty]
-                        if kept:
-                            aux_cabs[aux_key] = kept
-
-                for pos, item in enumerate(raw_data.get("AssetEntries", [])):
-                    if pos % 1024 == 0:
-                        self.check_cancelled()
-                    rel_src = str(item["Source"]).replace("\\", "/")
-                    if rel_src not in complete:
-                        continue
-                    name = item.get("Name")
-                    if not name:
-                        continue
-                    kind = item["Type"]
-                    scope = item.get("Scope", "default")
-                    path_id = str(item["PathID"])
-                    if not adapter.accept_scanned_entry(name, kind, scope):
-                        continue
-                    cab = item.get("Cab") or ""
-                    key = stable_id((uid, rel_src, cab, path_id, kind))
-                    entries[key] = {
-                        "id": key,
-                        "source": rel_src,
-                        "kind": kind,
-                        "scope": scope,
-                        "path_id": path_id,
-                        "name": name,
-                        "cab": cab,
-                        "offset": _offset(item.get("Offset", -1)),
-                        "comps": int(item.get("Comps", 0)),
-                    }
-                    if kind == "GameObject":
-                        entries[key]["mesh_status"] = item.get("MeshStatus", "unknown")
-                    if item.get("NeedsMesh"):
-                        entries[key]["needs_mesh"] = True
-                    if item.get("MeshKeys"):
-                        entries[key]["mesh_keys"] = item["MeshKeys"]
-                    if item.get("Width") and item.get("Height"):
-                        entries[key].update(width=int(item["Width"]), height=int(item["Height"]))
-                    if item.get("Duration") is not None:
-                        entries[key].update(
-                            duration=float(item["Duration"]),
-                            tracks=int(item.get("Tracks", 0)),
-                            core_bones=int(item.get("CoreBones", 0)),
-                            frames=int(item.get("Frames", 0)),
-                        )
-
-                aux_seen = {
-                    k: {(c["source"], int(c["offset"])) for c in v}
-                    for k, v in aux_cabs.items()
-                }
-                for pos, aux in enumerate(raw_data.get("AuxCabs", [])):
-                    if pos % 1024 == 0:
-                        self.check_cancelled()
-                    raw_key = str(aux.get("Key", "")).strip()
-                    src = str(aux.get("Source", "")).replace("\\", "/")
-                    if not raw_key or src not in complete:
-                        continue
-                    off = _offset(aux.get("Offset", -1))
-                    location = (src, int(off))
-                    if location[1] < 0:
-                        continue
-                    cab_name = str(aux.get("Cab", "")).strip()
-                    rank = int(aux.get("Rank", 1))
-                    for k in adapter.expand_aux_keys(raw_key):
-                        seen_set = aux_seen.setdefault(k, set())
-                        if location not in seen_set:
-                            seen_set.add(location)
-                            aux_cabs.setdefault(k, []).append({"source": src, "offset": off, "cab": cab_name, "rank": rank})
-
+                # 解析过程中发生更新时不能把新条目绑定到旧戳；也不能确认刚恢复的删除。
+                fresh = {}
+                current = adapter.discover_packages(game_path, fresh)
+                actual = {p.relative_to(game_path).as_posix(): fresh.get(p) or stamp(p) for p in current}
+                if actual != states:
+                    raise RuntimeError("STALE_SOURCE: 扫描期间资源包发生变化，请重试。")
+                for rel in removed_rel:
+                    _verify_removed(game_path, rel)
                 history = []
-                if candidate and candidate.get("root") == str(game_path) and candidate.get("revision"):
+                if candidate and candidate.get("revision"):
                     history = list(dict.fromkeys([candidate["revision"], *candidate.get("previous_revisions", [])]))[:8]
-                result = {
-                    "id": uid,
-                    "previous_revisions": history,
-                    "library_id": lib_id,
-                    "root": str(game_path),
-                    "adapter": adapter.id,
-                    "profile": bridge_game_type,
-                    "rules_id": rules_id,
-                    "scan_schema": SCAN_SCHEMA,
-                    "mesh_schema": MESH_SCHEMA,
-                    "source_states": list(outcomes.values()),
-                    "failed_sources": sorted(failed),
-                    "revision": stable_id((uid, SCAN_SCHEMA, rules_id, version, sorted(states.items()))),
-                    "version": version,
-                    "scopes": scan_scopes,
-                    "files": states,
-                    "entries": list(entries.values()),
-                    "aux_cabs": aux_cabs,
-                }
-                self.check_cancelled()
+                meta = dict(info, id=uid, library_id=lib_id, root=str(game_path), adapter=adapter.id,
+                            profile=bridge_game_type, version=version, scopes=scan_scopes, rules_id=rules_id,
+                            previous_revisions=history, scan_schema=SCAN_SCHEMA)
                 ready = staging if staging is not None else temp / "ready"
                 ready.mkdir()
-                write_json(ready / "catalog.json", result)
-                (temp / "Maps").rename(ready / "Maps")
+                if unity:
+                    result = unity_scan.merge_candidate(
+                        adapter, meta, states, candidate, cached, folder, temp, ready, scan,
+                        use_incremental, to_scan_rel, removed_rel, self.check_cancelled)
+                else:
+                    if scan["status"] != "ok" or scan["failed_sources"]:
+                        raise RuntimeError("SOURCE_INCOMPLETE: 原索引未改动。")
+                    result = standard_candidate(read_json(raw_out), meta, states, ready)
+                self.check_cancelled()
                 if (temp / "scan.log").is_file():
                     (temp / "scan.log").rename(ready / "scan.log")
                 if staging is None:
+                    IndexStore().stage_views(adapter, result, ready)
                     with self.publish_catalog(lib_id, ready):
                         pass
 
             return {
                 **base_result,
                 "scopes": scan_scopes,
-                "count": len(entries),
+                "count": len(result["entries"]),
                 "scanned": len(to_scan_paths),
-                "failed": len(failed),
+                "failed": len(result.get("failed_sources", [])),
                 "cached": False,
                 "incremental": use_incremental,
             }

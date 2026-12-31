@@ -14,6 +14,8 @@ from pathlib import Path
 from weakref import WeakValueDictionary
 
 # 保留旧模块的工具函数、缓存版本和扫描常量导入路径。
+from .catalog import reader_info
+from .reader_binding import ReaderBinding
 from .bridge_daemon import BridgeDaemon, _BRIDGE_JOB
 from .contracts import IMAGE_EXT, read_json, scoped, stable_id, stamp, write_json
 from .engine_reader import EngineReader
@@ -46,7 +48,7 @@ def _dir_bytes(path: Path) -> int:
     return total
 
 
-class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
+class BridgeClient(ScanRunner, PreviewCache, TextureQueue, ReaderBinding):
     """兼容现有游戏库、扫描与预览调用的读取器外观。"""
 
     def __init__(self, home: Path, reader_dir: Path | None = None):
@@ -59,6 +61,7 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
         self._engine = None if reader_dir is not None else "unity"
         self._cap_lock = threading.Lock()
         self._cap_key = self._capabilities = None
+        self.view_reader = None
         # 仅保留旧工具查询路径的属性；启动始终使用注册表认证后的入口。
         self.reader_dir = self.registry.reader_dir or resources / "readers" / "AnimeStudio"
         self.exe = self.reader_dir / "bin" / "GameArkive.Bridge.exe"
@@ -109,9 +112,10 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
     def library_thumbs_dir(self, library_id: str) -> Path:
         return self._storage_path(Path("data/libraries") / self._safe_lib_id(library_id) / "thumbs")
 
-    def catalog_maps_bin(self, catalog: dict) -> Path:
-        lib_id = str(catalog.get("library_id") or "").strip()
-        return self.library_catalog_dir(lib_id) / "Maps" / "catalog.bin"
+    def reader_metadata(self):
+        # 仅供读模型使用；启动和每次显式扫描仍须经注册表认证。
+        self.view_reader = reader_info(self.kernel_handle().manifest)
+        return self.view_reader
 
     def close(self) -> None:
         with self._proc_lock:

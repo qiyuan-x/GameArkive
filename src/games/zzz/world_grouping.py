@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from games.unity_catalog import is_patch
+
 import re
 
 from core.contracts import AssetEntity, link_scene_model, safe_name
@@ -137,7 +139,7 @@ def add_npcs(adapter, catalog, version, npc_groups, bangboo_groups, entities, se
             code = g["code"]
 
             clip_map = {}
-            for item in sorted(g["clips"], key=lambda a: (a["name"].casefold(), "Persistent/" not in a["source"])):
+            for item in sorted(g["clips"], key=lambda a: (a["name"].casefold(), not is_patch(a))):
                 if not _has_body_motion(item):
                     continue
                 clip_map.setdefault(item["name"].casefold(), item)
@@ -151,7 +153,7 @@ def add_npcs(adapter, catalog, version, npc_groups, bangboo_groups, entities, se
             if is_prop:
                 cn_name, en_name, localized = prop_info(code, (cn_name, en_name, localized))
             rid = f'{catalog["id"]}:zzz:{sec_id}:{gkey}'
-            aux_cabs = adapter._collect_aux_cabs(catalog, g["aux_keys"])
+            aux_refs = adapter._collect_mesh_refs(catalog, g["aux_keys"])
             formatted_models = adapter._simple_models(
                 catalog, g["models"], code, prefix_re, g["aux_keys"], idle_id, is_prop)
             primary = _link_scenes(section, formatted_models)
@@ -166,7 +168,7 @@ def add_npcs(adapter, catalog, version, npc_groups, bangboo_groups, entities, se
                 version=version,
                 models=formatted_models,
                 actions={c["id"]: {**c, "label": action_label(c["name"], code)} for c in clip_list},
-                aux_cabs=aux_cabs,
+                aux_refs=aux_refs,
                 native=catalog,
                 thumb_key=f"zzz_{sec_id}_{safe_name(code).lower()}",
                 action_groups=ACTION_GROUPS,
@@ -207,7 +209,7 @@ def add_wengines(adapter, catalog, version, wengine_groups, entities, sections) 
             version=version,
             models=formatted_models,
             actions={},
-            aux_cabs=adapter._collect_aux_cabs(catalog, [f"weapon_{w_key}", *model.get("mesh_keys", ())]),
+            aux_refs=adapter._collect_mesh_refs(catalog, [f"weapon_{w_key}", *model.get("mesh_keys", ())]),
             native=catalog,
             thumb_key=f"zzz_wengines_{safe_name(w_key).lower()}",
             action_groups=ACTION_GROUPS,
@@ -257,7 +259,7 @@ def add_enemies(adapter, catalog, version, enemy_groups, entities, sections) -> 
         code = m_grp["code"]
 
         clip_map = {}
-        for item in sorted(m_grp["clips"], key=lambda a: (a["name"].casefold(), "Persistent/" not in a["source"])):
+        for item in sorted(m_grp["clips"], key=lambda a: (a["name"].casefold(), not is_patch(a))):
             clip_map.setdefault(item["name"].casefold(), item)
         clip_list = list(clip_map.values())
         enemy_idle_id = _pick_idle_action_id(clip_list, explicit_idle=default_idle_override("enemies", code))
@@ -289,7 +291,7 @@ def add_enemies(adapter, catalog, version, enemy_groups, entities, sections) -> 
             version=version,
             models=formatted_models,
             actions={c["id"]: {**c, "label": action_label(c["name"], code)} for c in clip_list},
-            aux_cabs=adapter._collect_aux_cabs(catalog, enemy_keys),
+            aux_refs=adapter._collect_mesh_refs(catalog, enemy_keys),
             native=catalog,
             thumb_key=f"zzz_enemies_{safe_name(code).lower()}",
             action_groups=ACTION_GROUPS,

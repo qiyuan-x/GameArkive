@@ -1,5 +1,7 @@
 """同行者、独立形态的动作选择。"""
 
+from games.unity_catalog import track_ref
+
 from core.contracts import AssetEntity
 
 
@@ -27,7 +29,7 @@ def attach_default_tracks(clips: list[dict]) -> None:
         key = (clip["name"].casefold(), clip.get("duration"), clip.get("frames"))
         layer = layers.get(key)
         if layer:
-            clip["extra_clips"] = [{k: layer[k] for k in ("source", "cab", "path_id", "offset") if k in layer}]
+            clip["extra_clips"] = [track_ref(layer)]
 
 
 def companion_action(entity: AssetEntity, model: dict, entities: dict[str, AssetEntity],

@@ -116,7 +116,7 @@ class AssetEntity:
     version: str
     models: dict                 # model_id -> dict(id, name, label, variant, variant_key, variant_label, scene_key, scene_label, is_weapon, ...)
     actions: dict                # action_id -> dict(id, name, label, variant, group, duration, ...)
-    aux_cabs: tuple = ()
+    aux_refs: tuple = ()
     native: dict | None = None
     sample: Path | None = None
     thumb_key: str = ""
@@ -228,7 +228,7 @@ class AssetEntity:
             "default_model_id": self.default_model().get("id", ""),
             "models": self.models,
             "actions": self.actions,
-            "aux_cabs": list(self.aux_cabs),
+            "aux_refs": list(self.aux_refs),
             "thumb_key": self.thumb_key,
             "action_groups": list(self.action_groups),
             "idle_action_id": self.idle_action_id,
@@ -251,7 +251,7 @@ class AssetEntity:
             subtitle=str(data.get("subtitle") or ""),
             models=dict(data.get("models") or {}),
             actions=dict(data.get("actions") or {}),
-            aux_cabs=tuple(data.get("aux_cabs") or ()),
+            aux_refs=tuple(data.get("aux_refs", data.get("aux_cabs")) or ()),
             native=native,
             sample=None,
             thumb_key=str(data.get("thumb_key", "")),

@@ -3,24 +3,29 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
-from types import MappingProxyType
+
+from .card_index import CardIndex, IndexProjection
 
 
-@dataclass(frozen=True)
-class IndexProjection:
-    key: tuple
-    catalog: dict
-    adapter: object
-    sections: tuple
-    media_by_id: dict
-    fingerprints: dict
-    models: tuple
+class SearchService(CardIndex):
+    PROJECTION_LIMIT = 8
+    PROJECTION_BYTES = 32 * 1024**2
 
-
-class SearchService:
-    # 仅保留最近四库的卡片、媒体路由及缓存键原料，不持有动作、完整包表和场景。
-    PROJECTION_LIMIT = 4
+    def _remember_projection(self, lid, view, promote):
+        # 超预算的顺序检索只临时消费当前库，避免下次反向淘汰整个工作集。
+        cache = self._projections
+        cache.pop(lid, None)
+        if view.nbytes > self.PROJECTION_BYTES:
+            return
+        total = sum(item.nbytes for item in cache.values()) + view.nbytes
+        while len(cache) >= self.PROJECTION_LIMIT or total > self.PROJECTION_BYTES:
+            if not promote:
+                return
+            # 指定库的媒体点查优先于顺扫；尽量保留活动库。
+            active = self._configured["active_library"]
+            victim = next((key for key in cache if key != active), next(iter(cache)))
+            total -= cache.pop(victim).nbytes
+        cache[lid] = view
 
     def _invalidate_projections(self):
         self._generation += 1
@@ -33,7 +38,7 @@ class SearchService:
                     if lib.get("catalog") or (lib["id"] == active and self._catalog)]
             return self._generation, sorted(libs, key=lambda lib: lib["id"] != active)
 
-    def _projection(self, lib, generation):
+    def _projection(self, lib, generation, *, promote=False):
         lid = lib["id"]
         with self._library_io(lid):
             key = self._index_key(lib)
@@ -42,51 +47,44 @@ class SearchService:
                     return None
                 view = self._projections.get(lid)
                 if view and view.key == key:
-                    self._projections.move_to_end(lid)
+                    if promote:
+                        self._projections.move_to_end(lid)
                     return view
                 active = key == self._active_key
                 if active:
                     native, adapter = self._catalog, self._adapter
                     sections, media = self._sections, self._media_by_id
-            if not active:
+            view = None if active else self._load_card_index(lib, key)
+            if not active and view is None:
                 native, adapter, snap = self._load_snapshot(lib, read_only=True)
                 if not native:
                     return None
                 sections, media = snap.sections, snap.media_by_id
-            view = self._build_projection(key, native, adapter, sections if lib.get("path") else {}, media)
+            if view is None:
+                view = self._build_projection(key, native, adapter, sections if lib.get("path") else {}, media)
             if key != self._index_key(lib):
                 raise RuntimeError("索引或映射已变化，请重试。")
             with self._lock:
                 if generation != self._generation:
                     return None
-                self._projections[lid] = view
-                self._projections.move_to_end(lid)
-                while len(self._projections) > self.PROJECTION_LIMIT:
-                    self._projections.popitem(last=False)
+                self._remember_projection(lid, view, promote)
             return view
 
     def _build_projection(self, key, native, adapter, sections, media):
-        files = native.get("files", {})
-        sources = {row.get("source") for row in media.values()}
-        catalog = {**native, "files": {k: files[k] for k in sources if k in files}}
-        blocks, models, fingerprints = [], [], {}
+        blocks, fingerprints = [], {}
         for spec in adapter.sections():
             rows = []
             for item in sections.get(spec.id, ()):
                 if spec.view_mode == "media_2d":
-                    rows.append((self._media_text(item), self._media_card(item), None))
+                    rows.append((self._media_text(item), item, None))
                 else:
                     card = item.card()
                     rows.append((self._entity_text(card), card, item.thumb_key))
                     if item.thumb_key:
                         fingerprints[item.thumb_key] = self._thumb_fingerprint(item, adapter)
-                    for model in item.models.values():
-                        if model.get("source") in files:
-                            models.append((model["id"], files[model["source"]]))
             if rows:
                 blocks.append((spec, tuple(rows)))
-        return IndexProjection(key, MappingProxyType(catalog), adapter, tuple(blocks),
-                               MappingProxyType(media), MappingProxyType(fingerprints), tuple(models))
+        return IndexProjection.create(key, native, adapter, blocks, media, fingerprints)
 
     @staticmethod
     def _media_card(item: dict) -> dict:
@@ -147,8 +145,7 @@ class SearchService:
             if not view:
                 continue
             lid = lib["id"]
-            thumb_meta = self._load_thumb_meta(lid)
-            folder = self._active_thumbs_dir(lid)
+            thumb_meta = None
             for spec, rows in view.sections:
                 items, total = [], 0
                 for text, summary, thumb_key in rows:
@@ -157,9 +154,12 @@ class SearchService:
                     total += 1
                     if len(items) >= max_items:
                         continue
-                    card = deepcopy(summary)
+                    card = deepcopy(summary) if thumb_key is not None else self._media_card(summary)
                     card["library_id"] = lid
                     if thumb_key is not None:
+                        if thumb_meta is None:
+                            thumb_meta = self._load_thumb_meta(lid)
+                            folder = self._active_thumbs_dir(lid)
                         card["_thumb_info"] = self._thumb_record(
                             folder, thumb_key, thumb_meta.get(thumb_key), view.fingerprints.get(thumb_key))
                     items.append(card)

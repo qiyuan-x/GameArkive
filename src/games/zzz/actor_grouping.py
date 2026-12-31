@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from games.unity_catalog import is_patch, track_ref
+
 import re
 
 from core.contracts import AssetEntity, safe_name
@@ -110,7 +112,7 @@ def add_actors(adapter, catalog, version, merged_actors, entities, sections) -> 
                 is_stub,
                 scene_pref,
                 -comps,
-                "Persistent/" not in a["source"],
+                not is_patch(a),
                 len(a["name"]),
                 a["name"].casefold(),
             )
@@ -149,7 +151,7 @@ def add_actors(adapter, catalog, version, merged_actors, entities, sections) -> 
                 _normalize_variant(a["variant"]) != "",
                 a.get("core_bones") is not None and int(a.get("core_bones") or 0) == 0,
                 -int(a.get("tracks") or 0),
-                "Persistent/" not in a["source"],
+                not is_patch(a),
                 a["name"].casefold(),
             ),
         )
@@ -175,7 +177,7 @@ def add_actors(adapter, catalog, version, merged_actors, entities, sections) -> 
         base_aux_keys = {code.lower(), *code_aliases}
         for alias in code_aliases:
             grp["aux_keys"].add(alias)
-        aux_cabs = adapter._collect_aux_cabs(catalog, grp["aux_keys"])
+        aux_refs = adapter._collect_mesh_refs(catalog, grp["aux_keys"])
 
         # 全分组双轨主骨架索引：不仅覆盖待机，同时覆盖战斗/移动/剧情/展示等全部外观附加动作
         raw_clip_list = list(clip_map.values())
@@ -203,7 +205,7 @@ def add_actors(adapter, catalog, version, merged_actors, entities, sections) -> 
             mapped_tail = idle_base_tail(code, key, raw_tail)
             body = body_clips.get((base, mapped_tail)) or body_clips.get((base, raw_tail))
             if body:
-                clip["base_clip"] = {k: body[k] for k in ("source", "cab", "path_id", "offset") if k in body}
+                clip["base_clip"] = track_ref(body)
 
         # 过滤纯无主躯干的孤立动作残片（例如 Seed_Ani_Idle_Loop_01 或无 base_clip 的纯物理碎片）
         clip_list = [
@@ -238,7 +240,7 @@ def add_actors(adapter, catalog, version, merged_actors, entities, sections) -> 
                 m_keys.add((code + var_raw).lower())
                 m_keys.add(f"{code}_{var_raw}".lower())
                 m_keys.update(alias + var_raw.lower() for alias in code_aliases)
-            model_aux = adapter._collect_aux_cabs(catalog, m_keys) or aux_cabs
+            model_aux = adapter._collect_mesh_refs(catalog, m_keys) or aux_refs
             s_map = {} if is_scene_alt else {
                 sk: s_it["id"] for sk, s_it in scene_alts_by_variant.get(var_key, {}).items()
             }
@@ -257,7 +259,7 @@ def add_actors(adapter, catalog, version, merged_actors, entities, sections) -> 
                 "motion_base": base_key,
                 "idle_action_id": "" if static else _pick_idle_action_id(
                     clip_list, var_raw, explicit_idle, base_key),
-                "aux_cabs": model_aux,
+                "aux_refs": model_aux,
                 "skin_name": skin,
                 "form_name": form_name(var_raw, code),
                 "layer_names": names_by_layer,
@@ -298,7 +300,7 @@ def add_actors(adapter, catalog, version, merged_actors, entities, sections) -> 
             version=version,
             models=formatted_models,
             actions=actions_dict,
-            aux_cabs=aux_cabs,
+            aux_refs=aux_refs,
             native=catalog,
             thumb_key=f"zzz_{section}_{safe_name(code).lower()}",
             action_groups=ACTION_GROUPS,

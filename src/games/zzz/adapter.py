@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from games.unity_catalog import is_patch, mesh_group, mesh_groups
+
 import re
 from pathlib import Path
 
@@ -158,8 +160,8 @@ class ZzzAdapter(BlockGameAdapter):
                 keys.add(base_role.lower())
         return keys.difference(rules.AUX_IGNORED_KEYS)
 
-    def _collect_aux_cabs(self, catalog: dict, keys) -> tuple:
-        aux_map = catalog.get("aux_cabs") or {}
+    def _collect_mesh_refs(self, catalog: dict, keys) -> tuple:
+        aux_map = mesh_groups(catalog)
         if not aux_map:
             return ()
         result = []
@@ -169,12 +171,12 @@ class ZzzAdapter(BlockGameAdapter):
             if not k_low or k_low in rules.AUX_IGNORED_KEYS:
                 continue
             for item in aux_map.get(k_low, ()):
-                pair = (item["source"], int(item["offset"]))
+                pair = mesh_group(item)
                 if pair not in seen:
                     seen.add(pair)
                     result.append(item)
         result.sort(key=lambda c: (int(c.get("rank", 1)), source_order(c)))
-        return tuple(result)
+        return tuple(row.get("ref", row) for row in result)
 
     def _simple_models(self, catalog: dict, candidates: list[dict], code: str, prefix: str,
                        aux_keys: set[str], idle_id: str, is_prop: bool) -> dict[str, dict]:
@@ -188,7 +190,7 @@ class ZzzAdapter(BlockGameAdapter):
                 item["static_only"], name.endswith(("_ld", "_lod")),
                 tail not in ("", "001"), name.startswith("npc_bangboo_"),
                 tail not in ("avatar", "npc"), name.endswith("_ui"),
-                -int(item.get("comps", 0)), "Persistent/" not in item["source"], len(name), name,
+                -int(item.get("comps", 0)), not is_patch(item), len(name), name,
             )
 
         classified = []
@@ -216,7 +218,7 @@ class ZzzAdapter(BlockGameAdapter):
                 "scene_key": scene_key,
                 "scene_label": scene_label,
                 "idle_action_id": "" if item["static_only"] else idle_id,
-                "aux_cabs": self._collect_aux_cabs(catalog, aux_keys.union(item.get("mesh_keys", ()))),
+                "aux_refs": self._collect_mesh_refs(catalog, aux_keys.union(item.get("mesh_keys", ()))),
                 "label": name,
             }
         return models
@@ -236,7 +238,7 @@ class ZzzAdapter(BlockGameAdapter):
 
         # 分离网格可能与模型不同名。先核实依赖，再做去重和外观选择。
         # 只有骨架（rank 1）或低模（rank 2）不能补全空引用；跨包直连或未知布局不走此筛选。
-        mesh_keys = {k for k, refs in catalog.get("aux_cabs", {}).items()
+        mesh_keys = {k for k, refs in mesh_groups(catalog).items()
                      if k not in rules.AUX_IGNORED_KEYS and any(ref.get("rank") == 0 for ref in refs)}
         for entry in self.ordered_entries(catalog):
             if entry.get("needs_mesh") and mesh_keys.isdisjoint(entry.get("mesh_keys", ())):

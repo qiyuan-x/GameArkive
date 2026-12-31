@@ -54,7 +54,7 @@ class ExportFiles:
                 path.unlink(missing_ok=True)
             raise
 
-    def model(self, name: str, stem: str, fbx: Path, images: list[Path]) -> dict:
+    def model(self, name: str, stem: str, fbx: Path, images: list[Path], fmt: str = "fbx") -> dict:
         folder = self.folder(name)
         for image in images:
             if not image.is_file():
@@ -64,7 +64,7 @@ class ExportFiles:
                 # FBX 内部引用原文件名，不能把冲突的 PNG 单独改名。
                 folder = self.unique(folder, stem, "")
                 break
-        target = self.unique(folder, stem, ".fbx")
+        target = self.unique(folder, stem, {"fbx": ".fbx", "fbx-animation": ".fbx", "glb": ".glb"}[fmt])
         pairs = [(src, scoped(folder, src.name)) for src in images if not (folder / src.name).exists()]
         self.copy([*pairs, (fbx, target)])
         return {

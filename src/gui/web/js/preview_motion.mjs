@@ -3,7 +3,7 @@ import {
   Quaternion, QuaternionKeyframeTrack, VectorKeyframeTrack,
 } from 'three';
 
-// 与 PreviewMotion.cs 对应。时间和值保留为原缓冲区视图，不再解析材质、网格或重建骨架。
+// 与 PreviewMotion.cs 对应。仅需转换的值分配新数组，原缓冲区可重复解码。
 export function decodeMotion(bytes, model) {
   const data = new DataView(bytes);
   if (data.getUint32(0) !== 0x47524d31) throw new Error('无法识别预览轨道版本。');
@@ -22,11 +22,11 @@ export function decodeMotion(bytes, model) {
     const name = PropertyBinding.sanitizeNodeName(node);
     const times = take(count);
     if (kind === 'morph') {
-      const values = take(count);
+      const weights = take(count);
       if (!faces.has(name)) faces.set(name, model.getObjectByName(name)?.morphTargetDictionary);
       const index = faces.get(name)?.[channel];
       if (!Number.isInteger(index)) continue;
-      for (let i = 0; i < count; i++) values[i] = MathUtils.clamp(values[i] / 100, 0, 1);
+      const values = weights.map(weight => MathUtils.clamp(weight / 100, 0, 1));
       tracks.push(new NumberKeyframeTrack(`${name}.morphTargetInfluences[${index}]`, times, values));
     } else if (kind === 'position' || kind === 'scale') {
       tracks.push(new VectorKeyframeTrack(`${name}.${kind}`, times, take(count * 3)));

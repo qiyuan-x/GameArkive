@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from collections import Counter
 from pathlib import Path
 
+from .unity_catalog import business_rows, source_order
 from core.fs_utils import is_reparse, safe_entries, safe_subdir, walk_package_files
 from core.contracts import AssetEntity, GameDetectResult, LibrarySnapshot, SectionSpec
 
@@ -52,13 +53,6 @@ def _predownload_notice(root: Path) -> str:
         if found:
             return "检测到未合并的预下载差分包。目前仅读取已合并资源，请待官方启动器更新完成后再刷新。"
     return ""
-
-
-def source_order(item: dict) -> tuple:
-    """并行扫描没有固定返回顺序；同优先级时优先热更新包，再按物理位置选择。"""
-    source = item.get("source", "").replace("\\", "/")
-    return ("Persistent/" not in source, source, int(item.get("offset", -1)),
-            item.get("cab", ""), str(item.get("path_id", "")), item.get("id", ""))
 
 
 _AUX_ACTION = re.compile(
@@ -125,6 +119,7 @@ def describe_actions(entity: AssetEntity, *, adventure_prefix: str = "") -> None
 
 
 class GameAdapter(ABC):
+    engine = ""
     id: str = ""
     name: str = ""
     bridge_game_type: str = "Normal"
@@ -136,11 +131,6 @@ class GameAdapter(ABC):
     preview_material_properties: tuple[str, ...] = ()
     default_shader: str = "textured"  # "textured" | "toon"
     catalog_salt: str = "v1"
-
-    @staticmethod
-    def ordered_entries(catalog: dict) -> list[dict]:
-        entries = (e for e in catalog.get("entries", ()) if e.get("mesh_status") != "empty")
-        return sorted(entries, key=source_order)
 
     def preview_material_version(self, model: dict) -> int:
         """仅在材质清单格式变化时按需重建对应的模型预览。"""
@@ -187,9 +177,27 @@ class GameAdapter(ABC):
     def build_scan_spec(self, scopes: list[str], game_type: str | None = None) -> dict:
         """生成传给通用 C# Bridge 的规则驱动 ScanSpec JSON。"""
 
-    @abstractmethod
     def build_library(self, catalog: dict) -> LibrarySnapshot:
-        """将原始扫描 catalog 聚合为统一的 3D 实体与 2D 媒体快照。"""
+        """无游戏专属策略时，按标准条目和栏目生成模型及图片视图。"""
+        snap = LibrarySnapshot()
+        for row in catalog["entries"]:
+            spec = self.section_spec(row["scope"])
+            if not spec:
+                continue
+            key, name = row["id"], row["name"]
+            item = {k: row[k] for k in ("id", "name", "kind", "content_stamp")}
+            item["entry_ref"] = key
+            if row["kind"] == "image" and spec.view_mode == "media_2d":
+                item.update(group=spec.label, raw_name=name)
+                snap.media_by_id[key] = item
+            elif row["kind"] == "model" and spec.view_mode == "entity_3d":
+                item = AssetEntity(f'{catalog["id"]}:{spec.id}:{key}', spec.id, name, "", name, name,
+                                   False, catalog["version"], {key: item}, {}, thumb_key=f"model_{key}")
+                snap.entities[item.id] = item
+            else:
+                continue
+            snap.sections.setdefault(spec.id, []).append(item)
+        return snap
 
     def default_section_id(self) -> str:
         secs = self.sections()
@@ -260,7 +268,16 @@ class GameAdapter(ABC):
         return None
 
 
-class BlockGameAdapter(GameAdapter):
+class UnityAdapter(GameAdapter):
+    engine = "unity"
+
+    @staticmethod
+    def ordered_entries(catalog: dict) -> list[dict]:
+        entries = (e for e in business_rows(catalog) if e.get("mesh_status") != "empty")
+        return sorted(entries, key=source_order)
+
+
+class BlockGameAdapter(UnityAdapter):
     """标准安装树优先；独立快照只认指定短路径或直属的完整块。"""
 
     data_name: str

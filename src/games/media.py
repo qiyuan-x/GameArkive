@@ -1,5 +1,7 @@
 """两个适配器共用的本地图像选择和索引。"""
 
+from games.unity_catalog import track_ref
+
 
 def keep_image(images: dict, entry: dict) -> None:
     """同名时优先可直接导出的纹理，再比较像素数；同规格保留适配器的来源优先级。"""
@@ -15,8 +17,7 @@ def media_item(entry: dict, name: str, group: str, localized: bool, **details) -
     return {
         "id": entry["id"], "name": name, "raw_name": entry["name"],
         "group": group, "localized": localized, "kind": entry["kind"],
-        "source": entry["source"], "path_id": entry["path_id"], "cab": entry.get("cab", ""),
-        "offset": int(entry.get("offset", -1)),
+        **track_ref(entry),
         "width": entry.get("width", 0), "height": entry.get("height", 0),
         **details,
     }

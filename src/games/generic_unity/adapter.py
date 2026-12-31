@@ -7,7 +7,8 @@ from pathlib import Path
 
 from core.fs_utils import is_reparse, walk_package_files
 from core.contracts import AssetEntity, GameDetectResult, LibrarySnapshot, SectionSpec, safe_name
-from games.base import GameAdapter, action_words, describe_actions, game_version
+from games.unity_catalog import group_ref, track_ref
+from games.base import UnityAdapter, action_words, describe_actions, game_version
 from . import catalog as rules
 
 
@@ -63,7 +64,7 @@ def _pick_generic_idle(clips: list[dict]) -> str:
     return best_id
 
 
-class GenericUnityAdapter(GameAdapter):
+class GenericUnityAdapter(UnityAdapter):
     id = "generic_unity"
     name = "通用 Unity 游戏"
     bridge_game_type = "Normal"
@@ -133,9 +134,7 @@ class GenericUnityAdapter(GameAdapter):
                     "name": entry["name"],
                     "group": kind,
                     "kind": kind,
-                    "source": entry["source"],
-                    "path_id": entry["path_id"],
-                    "offset": int(entry.get("offset", -1)),
+                    **track_ref(entry),
                 }
                 sections["textures"].append(item)
                 continue
@@ -146,7 +145,7 @@ class GenericUnityAdapter(GameAdapter):
                 if low not in models or int(entry["comps"]) > int(models[low]["comps"]):
                     models[low] = entry
                 if not WEAPON_RE.search(low):
-                    source = (entry["source"], entry.get("cab", ""))
+                    source = group_ref(entry)
                     actors_by_source.setdefault(source, set()).add(low)
             elif kind == "AnimationClip":
                 clips.append(entry)
@@ -169,7 +168,7 @@ class GenericUnityAdapter(GameAdapter):
                 key = owner.casefold()
             else:
                 # 无主语的 Idle、Walk 等仅在同一源文件和 CAB 内有唯一候选时关联。
-                candidates = actors_by_source.get((clip["source"], clip.get("cab", "")), ())
+                candidates = actors_by_source.get(group_ref(clip), ())
                 if len(candidates) != 1:
                     continue
                 key = next(iter(candidates))

@@ -115,7 +115,9 @@ class ConfigStore:
             return {
                 "settings_error": self._settings_error,
                 "app_version": __version__,
-                "needs_rescan": bool(self._catalog and self._catalog.get("scan_schema") != SCAN_SCHEMA),
+                "needs_rescan": bool(self._catalog and (self._catalog.get("needs_rescan") or self._catalog.get("incomplete")
+                                      or self._catalog.get("catalog_schema") != 3
+                                      or self._catalog.get("scan_schema") != SCAN_SCHEMA)),
                 "path": active["path"] if has_active else "",
                 "theme": self._configured["theme"],
                 "sidebar_collapsed": bool(self._configured.get("sidebar_collapsed", False)),

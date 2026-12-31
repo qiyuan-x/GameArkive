@@ -1,11 +1,10 @@
-"""只按可复算的历史键回收预览和封面；未知内容不参与删除。"""
+"""只回收归属、完整性和失效状态均可证明的产物。"""
 
 import os
-import re
 import stat
 from pathlib import Path
 
-from .contracts import stable_id
+from . import artifact_store as store
 from .fs_utils import _linked, is_reparse
 
 
@@ -22,70 +21,46 @@ def _entries(folder):
         return
 
 
-def _model_files(folder):
-    # 只处理平铺的产物。跳过含子目录、重定向、暂存文件或未知文件的整组。
-    files = []
-    with os.scandir(folder) as listing:
-        for item in listing:
-            info = item.stat(follow_symlinks=False)
-            if (_linked(info) or not stat.S_ISREG(info.st_mode) or ".pending" in item.name
-                    or not (item.name in (".full_textures", ".motion_shapes.json")
-                            or item.name.endswith((".png", ".fbx", ".motion", ".textures.json")))):
-                return None
-            files.append((Path(item.path), info.st_size))
-    return files
-
-
 class CacheInventory:
     def _cache_candidates(self, lib, view):
         lid = lib["id"]
-        current = view.catalog.get("revision")
-        if not isinstance(current, str) or not re.fullmatch("[0-9a-f]{18}", current):
+        catalog = view.catalog
+        current = catalog.get("revision")
+        if not current or catalog.get("library_id") != lid:
             return
-        preview = self.bridge.library_preview_dir(lid)
+        history = set(catalog.get("previous_revisions", ())) - {current}
+        retained = set(catalog.get("retained_revisions", ()))
+        retained.add(catalog.get("parent_revision"))
         thumbs = self.bridge.library_thumbs_dir(lid)
-        history = {rev for rev in view.catalog.get("previous_revisions", ())[:8]
-                   if isinstance(rev, str) and re.fullmatch("[0-9a-f]{18}", rev)}
-        for key, record in self._load_thumb_meta(lid).items():
-            if key not in view.fingerprints or not isinstance(record, dict):
+        meta = self._load_thumb_meta(lid)
+        saved = list(meta.items())
+        if isinstance(meta.get("_history"), dict):
+            saved.extend((r.get("thumb_key"), r) for r in meta["_history"].values() if isinstance(r, dict))
+        for key, record in saved:
+            if not isinstance(record, dict) or record.get("library_id") != lid:
                 continue
+            path = self._owned_thumb(thumbs, key, record)
             revision = record.get("revision")
-            if (not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{18}", revision)
-                    or not isinstance(record.get("version"), int) or not record.get("model_id")):
-                continue
-            path = self._thumb_path(thumbs, key, record.get("file"))
-            if not path:
-                continue
-            if revision != current and len(history) < 8:
-                history.add(revision)
-            if path.is_file():
-                yield revision != current, path, [(path, path.stat().st_size)]
+            if path and (revision == current or revision in history):
+                expected = view.fingerprints.get(key)
+                stale = revision in history or (expected and any(record.get(k) != v for k, v in expected.items()))
+                yield bool(stale and revision not in retained), path, [(path, path.stat().st_size)]
 
-        def keys(revision):
-            models = {self.bridge.preview_key(revision, mid, stamp) for mid, stamp in view.models}
-            images = {stable_id((mid, revision)) + ".png" for mid in view.media_by_id}
-            return models, images
-
-        live_models, live_images = keys(current)
-        old_models, old_images = set(), set()
-        for revision in history - {current}:
-            models, images = keys(revision)
-            old_models.update(models)
-            old_images.update(images)
-
-        for entry, info in _entries(preview):
+        for entry, info in _entries(self.bridge.library_preview_dir(lid)):
             if not stat.S_ISDIR(info.st_mode):
                 continue
             folder = Path(entry.path)
-            if entry.name == "media2d":
-                for item, attrs in _entries(folder):
-                    if stat.S_ISREG(attrs.st_mode) and (item.name in old_images or item.name in live_images):
-                        path = Path(item.path)
-                        yield item.name not in live_images, path, [(path, attrs.st_size)]
-            elif entry.name in old_models or entry.name in live_models:
-                files = _model_files(folder)
-                if files is not None:
-                    yield entry.name not in live_models, folder, files
+            data = store.manifest(folder)
+            revision = data.get("revision")
+            if (data.get("library_id") != lid or data.get("kind") not in ("image", "model", "motion")
+                    or revision != current and revision not in history):
+                continue
+            # 旧 v4 目录、未声明文件、链接、未知代次都不是回收证据。
+            files = store.owned_files(folder, data)
+            if files:
+                abi = data["abi"]
+                obsolete = revision in history or abi != store.abi(catalog, *abi)
+                yield obsolete and revision not in retained, folder, files
 
     def _cache_inventory(self, library_id=None, *, prune=False):
         generation, libs = self._search_libraries()
@@ -126,8 +101,12 @@ class CacheInventory:
         try:
             if is_reparse(path.parent) or is_reparse(path):
                 return 0
-            for file, size in files:
-                if is_reparse(file):
+            if path.is_dir():
+                confirmed = store.owned_files(path, store.manifest(path), verify=True)
+                if not confirmed or set(confirmed) != set(files):
+                    return 0
+            for file, size in sorted(files, key=lambda pair: pair[0].name == store.MANIFEST):
+                if is_reparse(file) or file.stat().st_nlink != 1:
                     break
                 file.unlink()
                 removed += size

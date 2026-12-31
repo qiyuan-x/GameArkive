@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from games.unity_catalog import track_ref
+
 import re
 
 from .metadata import action_category, action_label, role_body_type
@@ -162,10 +164,7 @@ def assemble_actions(sec_id, gkey, raw_clips, detected_body_type, shared_adv_cli
             "group": action_category(cname, sec_id),
         }
         if base:
-            act["base_clip"] = {
-                "source": base["source"], "cab": base.get("cab", ""),
-                "path_id": base["path_id"], "offset": int(base.get("offset", -1)),
-            }
+            act["base_clip"] = track_ref(base)
             act["requires_base_clip"] = True
         actions[c_ent["id"]] = act
         clip_list_for_idle.append(act)

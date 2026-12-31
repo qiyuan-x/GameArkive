@@ -20,11 +20,10 @@ from .export_files import ExportFiles
 from .fs_utils import safe_entries
 from .index_store import INDEX_SCHEMA, IndexStore
 from .pe_icon import ensure_game_icon
-from .search_service import SearchService
-from .thumb_store import THUMB_SCHEMA_VERSION, ThumbStore
+from .thumb_store import THUMB_SCHEMA_VERSION
 
 
-class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheInventory):
+class LibraryService(ConfigStore, IndexStore, CacheInventory):
     """通用多游戏资源库服务（按游戏隔离缓存、分组结果持久化秒切、移除自动清盘）。"""
 
     def __init__(self, home: Path | str, reader_dir: Path | str | None = None, sample_dir: Path | str | None = None):
@@ -175,14 +174,15 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheIn
                 target["scopes"] = report.get("scopes", scan_scopes)
                 self.bridge.progress = {"phase": "grouping"}
                 try:
-                    loaded = self._load_snapshot(target, staging if staging.is_dir() else None)
+                    staged = staging.is_dir()
+                    loaded = self._load_snapshot(target, staging if staged else None, read_only=not staged)
                     if loaded[0] is None or loaded[0]["id"] != report["id"]:
                         raise ValueError("新索引与扫描结果不一致，未切换游戏库。")
                     with self._asset_lock, self._library_io(library_id):
                         self.bridge.check_cancelled()
                         if not staging.is_dir() and active and active["id"] != library_id:
                             self.bridge.stop_library_jobs()
-                        with self.bridge.publish_catalog(library_id, staging):
+                        with self.bridge.publish_catalog(library_id, staging), self._sync_views(target, loaded, staged):
                             with self._lock:
                                 self._commit_selection(libraries, target, loaded)
                         if not report.get("cached"):
@@ -261,7 +261,7 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheIn
                     entity.native,
                     model,
                     action,
-                    aux_cabs=model.get("aux_cabs") or entity.aux_cabs,
+                    aux_refs=model.get("aux_refs") or entity.aux_refs,
                     all_textures=all_textures,
                     force_refresh=force_refresh,
                     rebase_bone=rebase_bone,
@@ -280,7 +280,7 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheIn
                 self.bridge.enqueue_full_textures(
                     entity.native,
                     model,
-                    aux_cabs=model.get("aux_cabs") or entity.aux_cabs,
+                    aux_refs=model.get("aux_refs") or entity.aux_refs,
                     **self._adapter.preview_options(model),
                 )
             return file_path, (action["label"] if action else None), textures
@@ -300,13 +300,12 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheIn
                 pending = self.bridge.enqueue_full_textures(
                     entity.native,
                     model,
-                    aux_cabs=model.get("aux_cabs") or entity.aux_cabs,
+                    aux_refs=model.get("aux_refs") or entity.aux_refs,
                     **self._adapter.preview_options(model),
                 )
             fbx_file = self._last_preview
             if not fbx_file or fbx_file.parent != folder or not fbx_file.is_file():
-                fbx_file = next((p for p in sorted(folder.glob("*.fbx")) if not p.name.startswith("anim_")
-                                 and not p.name.endswith(".pending.fbx")), None)
+                fbx_file = self.bridge.cached_model(folder)
             if fbx_file is None:
                 return None, [], complete, pending
             return fbx_file, self.bridge.list_preview_textures(fbx_file, self._adapter.classify_texture), complete, pending
@@ -333,7 +332,7 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheIn
                 entity.native,
                 model,
                 action,
-                aux_cabs=model.get("aux_cabs") or entity.aux_cabs,
+                aux_refs=model.get("aux_refs") or entity.aux_refs,
                 all_textures=False,
                 force_refresh=False,
                 rebase_bone=adapter.rebase_bone_for_clip(action["name"]),
@@ -348,7 +347,7 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheIn
         for lib in libs:
             if library_id and lib["id"] != library_id:
                 continue
-            view = self._projection(lib, generation)
+            view = self._projection(lib, generation, promote=bool(library_id))
             if view and media_id in view.media_by_id:
                 with self._lock:
                     if self._generation == generation:
@@ -416,7 +415,8 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheIn
                 if names is None:
                     raise RuntimeError("读取器未返回 FBX 材质清单，请重新编译 Bridge。")
                 images = [scoped(source.parent, name) for name in names]
-            return {**dest.model(entity.name, stem, source, images), "anim_only": bool(anim_only)}
+            fmt = "fbx" if entity.sample else self.bridge.texture_manifest(source)["format"]
+            return {**dest.model(entity.name, stem, source, images, fmt), "anim_only": bool(anim_only)}
 
     def export_textures(
         self,
@@ -434,10 +434,9 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheIn
             else:
                 folder = self.bridge.model_cache_folder(entity.native, model)
                 if filename is None or not scoped(folder, filename).is_file():
-                    self.bridge.ensure_full_textures(entity.native, model, model.get("aux_cabs") or entity.aux_cabs,
+                    self.bridge.ensure_full_textures(entity.native, model, model.get("aux_refs") or entity.aux_refs,
                                                      **self._adapter.preview_options(model))
-                source = next((f for f in sorted(folder.glob("*.fbx")) if not f.name.startswith("anim_")),
-                              folder / "static.fbx")
+                source = self.bridge.cached_model(folder) or folder / "static.fbx"
             textures = self.bridge.list_preview_textures(source, self._adapter.classify_texture)
             if filename is not None:
                 textures = [t for t in textures if t["name"] == filename]

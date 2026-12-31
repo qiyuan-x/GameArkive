@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import tempfile
 import threading
 from collections import deque
 from pathlib import Path
 
-from .contracts import read_json, scoped, stamp, write_json
+from . import artifact_store as store
+from .contracts import read_json, scoped, write_json
 
 
 class TextureQueue:
@@ -30,8 +32,10 @@ class TextureQueue:
             return self._tex_errors.get(str(folder.resolve()), "")
 
     @staticmethod
-    def texture_terminal(folder: Path, revision=None, material_version=None) -> dict:
+    def texture_terminal(folder: Path, revision=None, material_version=None, key=None) -> dict:
         try:
+            if not store.valid_batch(folder, ".full_textures", key):
+                return {}
             record = read_json(folder / ".full_textures")
             files = record["files"]
             if (record["status"] not in ("complete", "degraded", "unresolved")
@@ -45,9 +49,11 @@ class TextureQueue:
             return {}
 
     @staticmethod
-    def _save_terminal(folder: Path, revision: str, version: int, result: dict, files: list) -> None:
-        status = result.get("status") or {}
-        counts = result.get("diagnostics") or {}
+    def _save_terminal(folder, catalog, model, options, result, files, artifact=None, aux_refs=()) -> None:
+        revision = catalog.get("revision", "")
+        version = options.get("material_version", 0)
+        status = result["status"] if isinstance(result.get("status"), dict) else {}
+        counts = store.diagnostics(catalog, model, result)
         if (counts.get("unresolved_refs") or counts.get("dependency_truncated")
                 or status.get("material") in ("partial", "unresolved")):
             state = "unresolved"
@@ -56,18 +62,22 @@ class TextureQueue:
             state = "degraded"
         else:
             state = "complete"
-        temp = folder / ".full_textures.part"
-        try:
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            temp = Path(tmp) / ".full_textures"
             write_json(temp, {"status": state, "revision": revision, "material_version": version,
                               "files": files, "extraction": status, "diagnostics": counts})
-            temp.replace(folder / ".full_textures")
-        finally:
-            temp.unlink(missing_ok=True)
+            store.publish(folder, Path(tmp), [temp.name])
+            store.register(folder, store.owner(catalog, model), ".full_textures", store.digest([options, aux_refs]),
+                           "textures", textures=files, artifact=artifact)
 
-    def ensure_full_textures(self, catalog: dict, model: dict, aux_cabs: tuple = (), **options) -> None:
+    def _current_textures(self, folder, catalog, options, aux_refs):
+        return self.texture_terminal(folder, catalog.get("revision", ""), options.get("material_version", 0),
+                                     store.digest([options, aux_refs]))
+
+    def ensure_full_textures(self, catalog: dict, model: dict, aux_refs: tuple = (), **options) -> None:
         folder = self.model_cache_folder(catalog, model)
         key = str(folder.resolve())
-        self.enqueue_full_textures(catalog, model, aux_cabs, **options)
+        self.enqueue_full_textures(catalog, model, aux_refs, **options)
         with self._tex_cond:
             # 导出当前模型优先于其他尚未开始的后台补图。
             for job in self._tex_queue:
@@ -76,7 +86,7 @@ class TextureQueue:
                     self._tex_queue.appendleft(job)
                     break
             self._tex_cond.wait_for(lambda: key not in self._tex_queued_keys and key != self._tex_active_key)
-            if not self.texture_terminal(folder, catalog.get("revision", ""), options.get("material_version", 0)):
+            if not self._current_textures(folder, catalog, options, aux_refs):
                 raise RuntimeError(self._tex_errors.get(key, "贴图补全未完成，请重试。"))
 
     def full_textures_state(self, folder: Path, revision=None, material_version=None) -> tuple[bool, bool]:
@@ -86,12 +96,12 @@ class TextureQueue:
             pending = not terminal and (key in self._tex_queued_keys or self._tex_active_key == key)
         return terminal.get("status") == "complete", pending
 
-    def enqueue_full_textures(self, catalog: dict, model: dict, aux_cabs: tuple = (), **options) -> bool:
+    def enqueue_full_textures(self, catalog: dict, model: dict, aux_refs: tuple = (), **options) -> bool:
         """完整和降级终态都不重复入队；解码或写盘失败不写终态。"""
-        if not catalog or not model or model.get("source") not in catalog.get("files", {}):
+        if not catalog or not model:
             return False
         folder = self.model_cache_folder(catalog, model)
-        if self.texture_terminal(folder, catalog.get("revision", ""), options.get("material_version", 0)):
+        if self._current_textures(folder, catalog, options, aux_refs):
             return False
         key = str(folder.resolve())
         with self._tex_cond:
@@ -101,7 +111,7 @@ class TextureQueue:
                 return True
             self._tex_errors.pop(key, None)
             self._tex_queued_keys.add(key)
-            self._tex_queue.append((key, catalog, model, tuple(aux_cabs or ()), options))
+            self._tex_queue.append((key, catalog, model, tuple(aux_refs or ()), options))
             if self._tex_worker is None or not self._tex_worker.is_alive():
                 self._tex_worker = threading.Thread(target=self._tex_worker_loop, name="bg-textures", daemon=True)
                 self._tex_worker.start()
@@ -116,11 +126,11 @@ class TextureQueue:
                 if self._tex_stop:
                     self._tex_active_key = None
                     return
-                key, catalog, model, aux_cabs, options = self._tex_queue.popleft()
+                key, catalog, model, aux_refs, options = self._tex_queue.popleft()
                 self._tex_queued_keys.discard(key)
                 self._tex_active_key = key
             try:
-                self._run_full_textures_job(catalog, model, aux_cabs, options)
+                self._run_full_textures_job(catalog, model, aux_refs, options)
             except Exception as exc:
                 with self._tex_cond:
                     self._tex_errors[key] = f"贴图补全失败：{exc}"
@@ -130,53 +140,38 @@ class TextureQueue:
                         self._tex_active_key = None
                     self._tex_cond.notify_all()
 
-    def _run_full_textures_job(self, catalog: dict, model: dict, aux_cabs: tuple, options: dict) -> None:
-        game_path = self.validate_game_root(catalog["root"])
-        model_src = scoped(game_path, model["source"])
-        if stamp(model_src) != catalog["files"].get(model["source"]):
-            raise RuntimeError("游戏文件已变化，请在库管理中重新扫描。")
+    def _run_full_textures_job(self, catalog: dict, model: dict, aux_refs: tuple, options: dict) -> None:
         folder = self.model_cache_folder(catalog, model)
-        revision = catalog.get("revision", "")
-        version = options.get("material_version", 0)
-        if self.texture_terminal(folder, revision, version):
+        if self._current_textures(folder, catalog, options, aux_refs):
             return
-        (folder / ".full_textures").unlink(missing_ok=True)
+        game_path, reader_file, profile, private = self.prepare_export(
+            catalog, model, aux_refs=aux_refs, operation="textures", folder=folder)
+        if ".full_textures" in store.manifest(folder).get("artifacts", {}):
+            (folder / ".full_textures").unlink(missing_ok=True)
         folder.mkdir(parents=True, exist_ok=True)
-        maps_bin = self.catalog_maps_bin(catalog)
-        sorted_aux = sorted(
-            aux_cabs,
-            key=lambda c: (int(c.get("rank", 1)), "Persistent/" not in c.get("source", "")),
-        )
-        game_type = catalog.get("profile") or "Normal"
-        res = self.daemon.request(
-            game_path,
-            maps_bin,
-            game_type,
-            {
-                **options,
-                "skip_external_shaders": bool(model.get("skip_external_shaders")),
-                "cmd": "export_textures_only",
-                "entry_ref": model["id"],
-                "model_source": model["source"],
-                "model_id": str(model["path_id"]),
-                "model_offset": str(model.get("offset", -1)),
-                "model_cab": str(model.get("cab") or ""),
-                "aux_cabs": [dict(c, offset=str(c["offset"])) for c in sorted_aux[:320]],
-                "aux_truncated": len(sorted_aux) > 320,
-                "output_dir": str(folder),
-                "low_priority": True,
-            },
-            background=True,
-        )
-        failed = int(res.get("failed", 0))
-        if failed and not res.get("diagnostics", {}).get("unresolved_refs"):
-            raise RuntimeError(f"{failed} 张贴图未能解码。")
-        files = res.get("files")
-        if "artifact" in res:
-            files = [row["path"] for row in res["artifact"]["files"]]
-        if files is None:
-            files = sorted(p.name for p in folder.glob("*.png") if p.is_file())
-        written = [name for name in files if scoped(folder, name).is_file()]
-        if len(written) + failed < max(len(files), int(res.get("total", 0))):
-            raise RuntimeError("部分贴图未写入缓存。")
-        self._save_terminal(folder, revision, version, res, written)
+        formats = catalog.get("supported_formats", {}).get("textures") or ["png"]
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            res = self.daemon.request(
+                game_path, reader_file, profile,
+                {
+                    **options, **private, "format": formats[0],
+                    "cmd": "export_textures_only", "entry_ref": store.reference(model),
+                    "output_dir": tmp, "low_priority": True,
+                },
+                background=True,
+            )
+            failed = int(res.get("failed", 0))
+            if failed and not store.diagnostics(catalog, model, res).get("unresolved_refs"):
+                raise RuntimeError(f"{failed} 张贴图未能解码。")
+            files = res.get("files")
+            if "artifact" in res:
+                files = [row["path"] for row in res["artifact"]["files"]]
+            if files is None:
+                raise RuntimeError("读取器未声明贴图产物。")
+            output = Path(tmp)
+            members = [name for name in files if scoped(output, name).is_file()]
+            store.publish(folder, output, members)
+            written = [name for name in files if scoped(folder, name).is_file()]
+            if len(written) + failed < max(len(files), int(res.get("total", 0))):
+                raise RuntimeError("部分贴图未写入缓存。")
+            self._save_terminal(folder, catalog, model, options, res, written, res.get("artifact"), aux_refs)

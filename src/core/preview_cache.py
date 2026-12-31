@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-import shutil
+import tempfile
 import threading
 from collections.abc import Callable
 from pathlib import Path
 
-from .contracts import IMAGE_EXT, read_json, scoped, stable_id, stamp, write_json
+from . import artifact_store as store
+from .artifact_store import PREVIEW_CACHE_SCHEMA
+from .contracts import IMAGE_EXT, read_json, scoped, stamp, write_json
+from .fs_utils import is_reparse
+from .reader_protocol import ReaderProtocolError, verify_files
 
 
-PREVIEW_CACHE_SCHEMA = "v4"
 TEXTURE_LABELS = {
     "basecolor": "BaseColor", "normal": "法线", "normal_light": "法线/光照",
     "light": "光照", "effect": "特效/查找表", "mask": "遮罩", "other": "其他",
@@ -18,26 +21,34 @@ TEXTURE_LABELS = {
 
 
 class PreviewCache:
-    @staticmethod
-    def preview_key(version, model_id, source_stamp):
-        return stable_id((PREVIEW_CACHE_SCHEMA, version, model_id, source_stamp))
+    def _artifact_dir(self, identity):
+        base = self.library_preview_dir(identity["library_id"])
+        path = base / store.digest(identity)
+        if scoped(base, path.name) != path:
+            raise ValueError("预览目录被重定向。")
+        return path
 
     def model_cache_folder(self, catalog: dict, model: dict) -> Path:
-        lib_id = str(catalog.get("library_id") or "").strip()
-        base_preview = self.library_preview_dir(lib_id)
-        # 资源 ID 保持稳定，产物随本库的包集合版本失效（包括间接依赖）。
-        version = catalog.get("revision") or catalog["id"]
-        model_key = self.preview_key(version, model["id"], catalog["files"][model["source"]])
-        return scoped(base_preview, model_key)
+        return self._artifact_dir(store.owner(catalog, model))
+
+    @staticmethod
+    def cached_model(folder: Path) -> Path | None:
+        for name, group in store.manifest(folder).get("artifacts", {}).items():
+            if group.get("role") == "model" and store.valid_batch(folder, name):
+                return folder / name
+        return None
 
     def invalidate_model_cache(self, catalog: dict, model: dict) -> None:
-        if not catalog or not model or model.get("source") not in catalog.get("files", {}):
+        if not catalog or not model:
             return
         folder = self.model_cache_folder(catalog, model)
-        self.forget_folder(folder)
-        if folder.exists():
+        if folder.exists() and self.forget_folder(folder) is not False:
             self.stop_library_jobs(catalog["library_id"])
-            shutil.rmtree(folder)
+            files = store.owned_files(folder, store.manifest(folder), verify=True)
+            if files:
+                for path, _ in files:
+                    path.unlink()
+                folder.rmdir()
 
     @staticmethod
     def texture_manifest(fbx: Path) -> dict | None:
@@ -46,7 +57,7 @@ class PreviewCache:
             data = read_json(fbx.with_suffix(".textures.json"))
             names = data["diffuse_files"]
             if data["fbx_stamp"] == stamp(fbx) and isinstance(names, list) and all(
-                isinstance(name, str) and Path(name).name == name and name.lower().endswith(".png")
+                isinstance(name, str) and Path(name).name == name and name not in ("", ".", "..")
                 for name in names
             ):
                 return data
@@ -89,7 +100,7 @@ class PreviewCache:
         catalog: dict,
         model: dict,
         clip: dict | None = None,
-        aux_cabs: tuple = (),
+        aux_refs: tuple = (),
         all_textures: bool = False,
         force_refresh: bool = False,
         rebase_bone: str | None = None,
@@ -103,41 +114,44 @@ class PreviewCache:
         non_diffuse_patterns: tuple[str, ...] = (),
         motion_only: bool = False,
         include_expressions: bool = False,
+        *, aux_cabs=None,
     ) -> Path:
+        if aux_cabs is not None:  # 兼容旧调用方的命名参数。
+            aux_refs = aux_cabs
         motion_only = bool(motion_only and clip)
-        anim_only = anim_only or motion_only
-        game_path = self.validate_game_root(catalog["root"])
-        model_src = scoped(game_path, model["source"])
-        if stamp(model_src) != catalog["files"].get(model["source"]):
-            raise RuntimeError("游戏文件已变化，请在库管理中重新扫描。")
+        anim_only = bool((anim_only or motion_only) and clip)
         base_clip = clip.get("base_clip") if clip else None
         requires_base = bool(clip and clip.get("requires_base_clip"))
         if requires_base and not base_clip:
             raise RuntimeError("缺少必需的基础动作，请更新游戏库。")
-        extra_clips = [ec for ec in (clip.get("extra_clips") or ()) if isinstance(ec, dict)] if clip else []
-        for dependency in (clip, base_clip, *extra_clips):
-            if dependency and stamp(scoped(game_path, dependency["source"])) != catalog["files"].get(dependency["source"]):
-                raise RuntimeError("游戏文件已变化，请在库管理中重新扫描。")
-
-        folder = self.model_cache_folder(catalog, model)
+        extras = (clip or {}).get("extra_clips") or ()
+        layers = ([{"role": "base", "ref": store.reference(base_clip), "required": requires_base}]
+                  if base_clip else [])
+        layers.extend({"role": "extra", "ref": store.reference(row)} for row in extras)
+        operation = "motion" if anim_only else "model"
+        identity = store.owner(catalog, model)
+        if anim_only:
+            identity.update(kind="motion", abi=store.abi(catalog, "model", "motion"),
+                            format="grm1" if motion_only else "fbx-animation")
+        folder = self._artifact_dir(identity)
+        game_path, reader_file, profile, private = self.prepare_export(
+            catalog, model, clip, aux_refs, operation=operation, folder=folder,
+            include_expressions=bool(motion_only and include_expressions))
         options = dict(material_version=material_version, texture_slots=texture_slots,
                        material_properties=material_properties, diffuse_slots=diffuse_slots,
                        non_diffuse_patterns=non_diffuse_patterns)
-        fbx_name = "static.fbx"
-        if clip:
-            key = clip["id"]
-            if base_clip or extra_clips:
-                # 合并策略更新只使多片段缓存失效，不影响原始模型和单段动作。
-                key_parts = ["merge-body-v1" if requires_base else "merge-v3", key]
-                if base_clip:
-                    key_parts.extend((base_clip["source"], base_clip.get("cab", ""), base_clip["path_id"]))
-                for ec in extra_clips:
-                    key_parts.extend((ec["source"], ec.get("cab", ""), ec["path_id"]))
-                key = stable_id(tuple(key_parts))
-            fbx_name = f"{'anim' if anim_only else 'clip'}_{key}.fbx"
-            if motion_only:
-                fbx_name = f"motion1_{'face' if include_expressions else 'rig'}_{key}.motion"
-        target_fbx = folder / fbx_name
+        fmt = identity["format"]
+        extension = {"fbx": "fbx", "glb": "glb", "grm1": "motion", "fbx-animation": "fbx"}[fmt]
+        intent = "export" if require_manifest or (anim_only and not motion_only) else "preview"
+        key = store.digest((
+            identity, operation, fmt, intent, options if not anim_only else None, model.get("rig_id"),
+            model.get("static_mesh"), model.get("skip_external_shaders"), aux_refs,
+            (store.abi(catalog, "motion"), store.dependency(clip), store.dependency(base_clip),
+             [store.dependency(row) for row in extras], requires_base, model.get("core_body_paths"),
+             include_expressions, rebase_bone) if clip else None,
+        ))
+        stem = ("anim_" if anim_only else "clip_" if clip else "static_") + key
+        target_fbx = folder / f"{stem}.{extension}"
 
         def usable(path: Path) -> bool:
             if not path.is_file():
@@ -156,7 +170,7 @@ class PreviewCache:
             if force_refresh and not anim_only and folder.exists():
                 self.invalidate_model_cache(catalog, model)
 
-            if not force_refresh and usable(target_fbx):
+            if not force_refresh and store.valid_batch(folder, target_fbx.name, key) and usable(target_fbx):
                 manifest = self.texture_manifest(target_fbx)
                 current = (manifest is not None and "status" in manifest and "diagnostics" in manifest
                            and (not requires_base or manifest["status"].get("binding") == "ok")
@@ -165,70 +179,22 @@ class PreviewCache:
                            and all((folder / name).is_file() for name in manifest["diffuse_files"]))
                 if current:
                     if all_textures and not anim_only:
-                        self.ensure_full_textures(catalog, model, aux_cabs, **options)
+                        self.ensure_full_textures(catalog, model, aux_refs, **options)
                     if not background:
                         self.preview_progress = {"active": False, "stage": "加载模型…", "pct": 70}
                     return target_fbx
 
             folder.mkdir(parents=True, exist_ok=True)
-            maps_bin = self.catalog_maps_bin(catalog)
-            sorted_aux = sorted(
-                aux_cabs,
-                key=lambda c: (int(c.get("rank", 1)), "Persistent/" not in c.get("source", "")),
-            )
-            # 同一模型的表情只依赖已解析的蒙皮网格；CAB 必须来自当前索引，不能使用缓存提供的路径。
-            shape_file = folder / ".motion_shapes.json"
-            known_shapes = False
-            if motion_only and include_expressions and shape_file.is_file():
-                try:
-                    shapes = set(read_json(shape_file)["cabs"])
-                except (OSError, ValueError, KeyError, TypeError):
-                    shapes = set()
-                needed = {}
-                for entry in sorted_aux:
-                    if entry.get("cab") in shapes:
-                        needed.setdefault(entry["cab"], entry)
-                if needed:
-                    sorted_aux = list(needed.values())
-                    known_shapes = True
-            game_type = catalog.get("profile") or "Normal"
-            pending = target_fbx.with_suffix(".pending" + target_fbx.suffix)
             payload = {
-                "cmd": "export_fbx",
-                "entry_ref": clip["id"] if anim_only and clip else model["id"],
-                "model_ref": model["id"],
-                **options,
-                "model_source": model["source"],
-                "model_id": str(model["path_id"]),
-                "model_offset": str(model.get("offset", -1)),
-                "model_cab": str(model.get("cab") or ""),
-                "clip_source": clip["source"] if clip else "",
-                "clip_id": str(clip["path_id"]) if clip else "",
-                "clip_offset": str(clip.get("offset", -1)) if clip else "-1",
-                "clip_cab": str(clip.get("cab") or "") if clip else "",
-                "base_clip_cab": str(base_clip.get("cab") or "") if base_clip else "",
-                "required_base_paths": model.get("core_body_paths", ()) if requires_base else (),
-                "base_clip_source": base_clip["source"] if isinstance(base_clip, dict) else "",
-                "base_clip_id": str(base_clip["path_id"]) if isinstance(base_clip, dict) else "",
-                "base_clip_offset": str(base_clip.get("offset", -1)) if isinstance(base_clip, dict) else "-1",
-                "extra_clips": [
-                    {
-                        "source": ec["source"],
-                        "id": str(ec["path_id"]),
-                        "cab": ec.get("cab", ""),
-                        "offset": str(ec.get("offset", -1)),
-                    }
-                    for ec in extra_clips
-                ],
-                "aux_cabs": [dict(c, offset=str(c["offset"])) for c in sorted_aux[:320]],
-                "aux_truncated": len(sorted_aux) > 320,
-                "output": str(pending),
+                "cmd": "export_fbx", "format": fmt,
+                "entry_ref": store.reference(clip if anim_only else model),
+                "model_ref": store.reference(model),
+                "action_ref": store.reference(clip) if clip else None,
+                "layers": layers, "rig_id": model.get("rig_id"), "intent": intent,
+                **options, **private,
                 "anim_only": bool(anim_only and clip),
                 "motion_only": motion_only,
                 "include_expressions": bool(motion_only and include_expressions),
-                "known_shapes": known_shapes,
-                "static_mesh": bool(model.get("static_mesh") and not clip),
-                "skip_external_shaders": bool(model.get("skip_external_shaders")),
                 "all_textures": bool(all_textures),
                 "low_priority": bool(background),
                 "rebase": bool(clip and rebase_bone),
@@ -242,80 +208,80 @@ class PreviewCache:
             if not background:
                 self.preview_progress = {"active": True, "stage": "读取模型…", "pct": 5}
             try:
-                result = self.daemon.request(game_path, maps_bin, game_type, payload, on_progress=_on_prog, background=background)
-                if requires_base and result.get("status", {}).get("binding") != "ok":
-                    raise RuntimeError("必需的基础动作未绑定，无法播放。")
-                if not usable(pending):
-                    raise RuntimeError("未生成预览轨道，请更新读取器。" if motion_only else "未能生成可预览的模型。")
-                if require_manifest and "diffuse_files" not in result:
-                    raise RuntimeError("读取器未返回 FBX 材质清单，请重新编译 Bridge。")
-                pending.replace(target_fbx)
-                if not known_shapes and result.get("shape_cabs"):
-                    write_json(shape_file, {"cabs": result["shape_cabs"]})
-                if "diffuse_files" in result or "status" in result:
-                    manifest = target_fbx.with_suffix(".textures.json")
-                    temp = manifest.with_suffix(".pending")
-                    write_json(temp, {
-                        "fbx_stamp": stamp(target_fbx),
-                        "diffuse_files": result.get("diffuse_files", []),
-                        "status": result.get("status", {}),
-                        "diagnostics": result.get("diagnostics", {}),
-                        "revision": catalog.get("revision", ""),
+                with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                    output = Path(tmp)
+                    pending = output / target_fbx.name
+                    payload["output"] = str(pending)
+                    result = self.daemon.request(game_path, reader_file, profile, payload,
+                                                 on_progress=_on_prog, background=background)
+                    status = result["status"] if isinstance(result.get("status"), dict) else {}
+                    diagnostics = store.diagnostics(catalog, model, result)
+                    if requires_base and status.get("binding") != "ok":
+                        raise RuntimeError("必需的基础动作未绑定，无法播放。")
+                    if not usable(pending):
+                        raise RuntimeError("未生成预览轨道，请更新读取器。" if motion_only else "未能生成可预览的模型。")
+                    if require_manifest and fmt == "fbx" and "diffuse_files" not in result:
+                        raise RuntimeError("读取器未返回 FBX 材质清单，请重新编译 Bridge。")
+                    artifact = result.get("artifact")
+                    diffuse = result.get("diffuse_files", [])
+                    textures = [row["path"] for row in artifact["files"]
+                                if row["path"] not in (artifact["main"], artifact.get("manifest"))] if artifact else diffuse
+                    if any(name not in textures or Path(name).name != name for name in diffuse):
+                        raise ValueError("材质引用了清单外的贴图。")
+                    shape = self.save_shapes(output, result)
+                    manifest = pending.with_suffix(".textures.json")
+                    write_json(manifest, {
+                        "fbx_stamp": stamp(pending), "diffuse_files": diffuse,
+                        "status": status, "diagnostics": diagnostics,
+                        "revision": catalog.get("revision", ""), "format": fmt,
                         "anim_only": anim_only,
                         "materials": result.get("materials", {}),
                         "material_version": material_version,
                     })
-                    temp.replace(manifest)
-                    status = result.get("status", {})
+                    companions = [manifest.name] + ([shape] if shape else [])
+                    # v2 清单已由 EngineReader 校验。旧进程内调用只接受明确列出的贴图。
+                    members = ([row["path"] for row in artifact["files"]] if artifact else
+                               [target_fbx.name, *(name for name in textures if (output / name).is_file())])
+                    store.publish(folder, output, [*members, *companions])
+                    store.register(folder, identity, target_fbx.name, key, operation, textures=textures,
+                                   companions=companions, artifact=artifact)
                     if (not anim_only and status.get("material") in ("none", "unresolved")
-                            and result.get("diagnostics", {}).get("materials") == 0):
-                        self._save_terminal(folder, catalog.get("revision", ""), material_version, result, [])
+                            and diagnostics.get("materials") == 0):
+                        self._save_terminal(folder, catalog, model, options, result, [], aux_refs=aux_refs)
                 if all_textures and not anim_only:
-                    self.ensure_full_textures(catalog, model, aux_cabs, **options)
+                    self.ensure_full_textures(catalog, model, aux_refs, **options)
             finally:
-                pending.unlink(missing_ok=True)
-                target_fbx.with_suffix(".textures.pending").unlink(missing_ok=True)
                 if not background:
                     self.preview_progress = {"active": False, "stage": "加载模型…", "pct": 70}
 
             return target_fbx
 
     def preview_image(self, catalog: dict, item: dict, out_png: Path | None = None) -> Path:
-        game_path = self.validate_game_root(catalog["root"])
-        src_path = scoped(game_path, item["source"])
-        if stamp(src_path) != catalog["files"].get(item["source"]):
-            raise RuntimeError("游戏文件已变化，请在库管理中重新扫描。")
-
-        if out_png is None:
-            lib_id = str(catalog.get("library_id") or "").strip()
-            art_dir = scoped(self.library_preview_dir(lib_id), "media2d")
-            art_dir.mkdir(parents=True, exist_ok=True)
-            key = stable_id((item["id"], catalog["revision"])) if catalog.get("revision") else item["id"]
-            out_png = art_dir / f"{key}.png"
-        else:
-            out_png = Path(out_png)
-            out_png.parent.mkdir(parents=True, exist_ok=True)
-        if out_png.is_file() and out_png.stat().st_size > 64:
+        identity = store.owner(catalog, item, "image")
+        folder = self._artifact_dir(identity)
+        game_path, reader_file, profile, private = self.prepare_export(
+            catalog, item, operation="image", folder=folder)
+        cache = out_png is None
+        out_png = folder / "image.png" if cache else Path(out_png)
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        key = store.digest(identity)
+        if cache and store.valid_batch(folder, out_png.name, key):
             return out_png
-
-        maps_bin = self.catalog_maps_bin(catalog)
-        game_type = catalog.get("profile") or "Normal"
-        pending = out_png.with_suffix(".part")
-        try:
-            self.daemon.request(game_path, maps_bin, game_type, {
-                "cmd": "export_image",
-                "entry_ref": item["id"],
-                "source": item["source"],
-                "path_id": str(item["path_id"]),
-                "offset": str(item.get("offset", -1)),
-                "cab": str(item.get("cab") or ""),
-                "output": str(pending),
+        with tempfile.TemporaryDirectory(dir=out_png.parent) as tmp:
+            pending = Path(tmp) / out_png.name
+            result = self.daemon.request(game_path, reader_file, profile, {
+                "cmd": "export_image", "format": identity["format"], "entry_ref": store.reference(item),
+                **private, "output": str(pending),
             })
             if not pending.is_file() or pending.stat().st_size <= 64:
                 raise RuntimeError("2D 图片解码失败。")
-            pending.replace(out_png)
-        finally:
-            pending.unlink(missing_ok=True)
+            if cache:
+                artifact = result.get("artifact")
+                members = [row["path"] for row in artifact["files"]] if artifact else [out_png.name]
+                store.publish(folder, Path(tmp), members)
+                store.register(folder, identity, out_png.name, key, "image", artifact=artifact)
+            else:
+                pending.replace(out_png)
         return out_png
 
     def list_preview_textures(self, fbx_path: Path, classify: Callable[[str], str]) -> list[dict]:
@@ -324,9 +290,21 @@ class PreviewCache:
             return []
         textures = []
         bound = {name.casefold() for name in self.diffuse_manifest(fbx_path) or ()}
-        for item in folder.iterdir():
-            if not item.is_file() or item.suffix.lower() not in IMAGE_EXT:
-                continue
+        if folder.is_relative_to(self.libraries_root):
+            # 已管理产物只展示、导出已登记的贴图。用户自选的离线样例没有读取器清单。
+            records = {}
+            for group in store.manifest(folder).get("artifacts", {}).values():
+                names = set(group["textures"])
+                records.update({row["path"]: row for row in group["files"] if row["path"] in names})
+            try:
+                verify_files(folder, list(records.values()))
+            except ReaderProtocolError:
+                return []
+            images = (folder / name for name in records)
+        else:
+            images = (p for p in folder.iterdir() if p.is_file() and not is_reparse(p)
+                      and p.suffix.lower() in IMAGE_EXT)
+        for item in images:
             name = item.name.casefold()
             kind = "basecolor" if name in bound else classify(name)
             textures.append({
