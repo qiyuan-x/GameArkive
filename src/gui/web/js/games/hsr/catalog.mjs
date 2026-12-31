@@ -9,6 +9,19 @@ export const icons = {
   images: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="9.5" r="1.5"/><path d="m5.5 17.5 4.5-4.5 3 3 2.5-2.5 3 4"/>',
 };
 
+// 只对有明确不透明着色器绑定的底色展示 RGB。共用贴图含透明材质时保留原样。
+export function panelTextures({ textures, materials }) {
+  const bindings = Object.values(materials || {});
+  return textures.map(tex => {
+    if (!tex.is_diffuse && tex.category !== 'basecolor') return tex;
+    const uses = bindings.filter(m => [m._MainTex, m._BaseMap, m._AlbedoMap].includes(tex.name));
+    const rgb = uses.length && uses.every(m => /\/(CharacterBase|CharacterFace|CharacterHair)$/.test(m.shader)
+      && m._AlphaClip !== 1 && m._Surface !== 1 && m._UseAlpha !== 1
+      && (m._SrcBlend == null || m._DstBlend == null || (m._SrcBlend === 1 && m._DstBlend === 0)));
+    return rgb ? { ...tex, previewRgb: true } : tex;
+  });
+}
+
 export function variantActions({ shared, own, model }) {
   // 先隔离骨架，再决定无独立动作的外观能否沿用基础动作。
   const sameRig = a => (a.motion_base || '') === (model.motion_base || '');

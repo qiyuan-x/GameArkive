@@ -14,6 +14,13 @@ namespace GameArkive.Bridge;
 internal sealed class CabMapLookup
 {
     private readonly string _gameRoot;
+    private readonly bool _trackUsers;
+    private Dictionary<string, List<string>>? _users;
+    private const int MaxUsers = 32;
+
+    // 反向边只给出候选。超过上限时不取子集，否则可能误判为唯一。
+    public IReadOnlyList<string> Users(string cab) =>
+        _users != null && _users.TryGetValue(cab, out var users) && users.Count <= MaxUsers ? users : [];
     private CabEntries _entries = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly FieldInfo OffsetsField = AnimeStudioBindings.Field<Dictionary<string, HashSet<long>>>(
@@ -39,9 +46,12 @@ internal sealed class CabMapLookup
             throw new InvalidOperationException("AssetsHelper.Entry 绑定无效。");
     }
 
-    public CabMapLookup(string gameRoot, string? mapBin)
+    public CabMapLookup(string gameRoot, string? mapBin) : this(gameRoot, mapBin, false) { }
+
+    public CabMapLookup(string gameRoot, string? mapBin, bool trackUsers)
     {
         _gameRoot = gameRoot;
+        _trackUsers = trackUsers;
         Load(mapBin);
     }
 
@@ -66,13 +76,16 @@ internal sealed class CabMapLookup
         if (mapBin == null) { Clear(); return; }
         using var stream = OpenMap(mapBin);
         var map = new CabEntries(StringComparer.OrdinalIgnoreCase);
-        ReadMap(stream, _gameRoot, map);
+        var users = _trackUsers ? new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase) : null;
+        ReadMap(stream, _gameRoot, map, users);
+        _users = users;
         _entries = map; // 校验成功才替换，reload 失败时仍可使用旧表。
     }
 
     public void Clear()
     {
         _entries.Clear();
+        _users = null;
         AssetsHelper.Clear();
     }
 
@@ -82,7 +95,8 @@ internal sealed class CabMapLookup
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     // 增量加载只做校验，不再构造第二份完整索引。
-    private static void ReadMap(FileStream fs, string rootDir, CabEntries? map)
+    private static void ReadMap(FileStream fs, string rootDir, CabEntries? map,
+        Dictionary<string, List<string>>? users = null)
     {
         using var br = new BinaryReader(fs, StrictUtf8, leaveOpen: true);
         int Count(int minBytes)
@@ -127,7 +141,14 @@ internal sealed class CabMapLookup
                 var offset = br.ReadInt64();
                 int depCount = Count(1);
                 for (int k = 0; k < depCount; k++)
-                    fs.Seek(StringLength(), SeekOrigin.Current);
+                {
+                    if (users == null) { fs.Seek(StringLength(), SeekOrigin.Current); continue; }
+                    var dependency = ReadText();
+                    if (!users.TryGetValue(dependency, out var parents))
+                        users[dependency] = parents = [];
+                    if (parents.Count <= MaxUsers && (parents.Count == 0 || parents[^1] != cabName))
+                        parents.Add(cabName);
+                }
 
                 if (!pathPool.TryGetValue(relPath, out var fullPath))
                 {

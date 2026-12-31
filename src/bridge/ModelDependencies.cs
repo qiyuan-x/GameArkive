@@ -189,7 +189,8 @@ internal static partial class ServeEngine
                             if (skin.m_Bones != null)
                                 foreach (var bone in skin.m_Bones) Follow(file, bone);
                         }
-                        if (!animOnly)
+                        // SR 面部模板材质可能位于共享程序包，改由 BindSrArt 按对象读取。
+                        if (!animOnly && !SrMask(game, renderer))
                             foreach (var mat in renderer.m_Materials) Follow(file, mat, inspect: true);
                         break;
                     case MeshFilter filter when !animOnly:

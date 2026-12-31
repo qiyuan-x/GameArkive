@@ -49,6 +49,10 @@ const {
   toggleShowcaseMode, resetShowcaseSession,
 } = createStudioShowcase(studio, panels);
 
+function panelTextures(result) {
+  return result.textures ? (activeCatalog().panelTextures?.(result) ?? result.textures) : [];
+}
+
 function stopTexFillPoll() {
   ++texFillRevision;
   captureAfterFill = null;
@@ -74,7 +78,7 @@ function scheduleTexFillPoll(entityId, modelId) {
       const res = await api('model_textures', entityId, modelId);
       if (!current()) return;
       if (Array.isArray(res?.textures)) {
-        state.textures = res.textures;
+        state.textures = panelTextures(res);
         if (state.loadedEntityId === entityId && state.loadedModelId === modelId) {
           await viewer?.updateMaterialMaps?.(state.textures);
           if (!current()) return;
@@ -474,7 +478,7 @@ export async function refreshStudioKernel(previous) {
     syncShowcaseControls();
     thumbContext = result.thumb_context;
     drawTransport();
-    state.textures = result.textures || [];
+    state.textures = panelTextures(result);
     degradedModel = degradedPreview(result);
     setStageStatus(state.shownActionId ? 'motion' : 'static');
     drawTextures();
@@ -738,7 +742,7 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
     stopPoll();
     if (version !== state.revision) return false;
     if (rebindGlb && result.format !== 'glb') throw new Error('预览格式已切换，请重新选择模型。');
-    state.textures = result.textures || [];
+    state.textures = panelTextures(result);
     degradedModel = degradedPreview(result);
     reportExtraction(result);
     if (result.texture_error) notice(`补全贴图失败：${result.texture_error}`, { error: true });

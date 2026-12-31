@@ -86,6 +86,7 @@ internal static partial class ServeEngine
                 ?? throw new InvalidOperationException(WithLoggerHint("资源包中未找到选定模型。"));
 
             var report = new ExportReport(cabIndex, plan.Truncation(req));
+            using var art = BindSrArt(model, game, cabIndex);
             report.ReadMaterials(model, req, game);
             var allTextures = report.Textures;
 

@@ -218,8 +218,6 @@ def variant_label(code: str, variant: str, kind_tag: str = "") -> str:
         base = "默认外观" if var in ("", "00") else var
     if kind_tag == "render":
         return f"{base} · 剧情渲染"
-    if kind_tag == "bare":
-        return f"{base} · 纯网格"
     return base
 
 

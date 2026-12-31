@@ -80,7 +80,7 @@
   justify-content: center;
   background: repeating-conic-gradient(var(--checker-a) 0% 25%, var(--checker-b) 0% 50%) 50% / 18px 18px;
 }
-.modal-body img { max-width: 100%; max-height: 68vh; object-fit: contain; border-radius: 6px; box-shadow: var(--shadow-md); }
+.modal-body :is(img, .rgb-preview) { max-width: 100%; max-height: 68vh; object-fit: contain; border-radius: 6px; box-shadow: var(--shadow-md); }
 #lightbox .modal-body { min-height: 0; }
 #lightbox .modal-head { flex-wrap: wrap; }
 #lightbox .modal-head > div:first-child { min-width: 0; overflow-wrap: anywhere; }

@@ -1,7 +1,7 @@
 import { $, btn, el, formatBytes } from './api.js';
 import { actionTitle } from './games/catalogs.mjs';
 import { LAYER_ORDER, state } from './state.js';
-import { openTexLightbox } from './lightbox.js';
+import { openTexLightbox, showTextureRgb } from './lightbox.js';
 import { drawExportMenu } from './studio_export.js';
 
 const EYE_ON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.8"/></svg>';
@@ -474,6 +474,7 @@ export function createStudioPanels(studio) {
       card.title = `${tex.name} · ${tex.kind || ''} · ${formatBytes(tex.bytes)}`;
       const thumb = el('div', 'tex-thumb');
       const img = el('img');
+      if (tex.previewRgb) img.onload = () => showTextureRgb(img, 256);
       img.src = tex.url;
       img.alt = tex.name;
       img.loading = 'lazy';

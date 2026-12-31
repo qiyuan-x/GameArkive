@@ -25,7 +25,7 @@ internal static partial class ServeEngine
             Logger.Default = _logger;
             Logger.Flags = LoggerEvent.Error;
             _game = GameResolver.Resolve(profile);
-            _index = new CabMapLookup(Root, MapPath(catalog));
+            _index = new CabMapLookup(Root, MapPath(catalog), _game.Type == GameType.SR);
         }
 
         private static string? MapPath(string? path) =>

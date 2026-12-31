@@ -410,5 +410,5 @@
 .tex-card { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); padding: 0; overflow: hidden; display: flex; flex-direction: column; text-align: left; }
 .tex-card:hover { border-color: var(--accent); }
 .tex-thumb { aspect-ratio: 1; width: 100%; background: repeating-conic-gradient(var(--checker-a) 0% 25%, var(--checker-b) 0% 50%) 50% / 14px 14px; overflow: hidden; }
-.tex-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.tex-thumb :is(img, .rgb-preview) { width: 100%; height: 100%; object-fit: cover; display: block; }
 .tex-caption { padding: 3px 5px; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

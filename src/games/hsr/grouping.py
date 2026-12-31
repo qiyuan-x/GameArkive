@@ -128,6 +128,10 @@ def build_entity(adapter, catalog, version, sec_id, gkey, deduped, actions, clip
             deduped.append((3, "40", "shared", shared))
 
     primary_ent = deduped[0][3]
+    # 同一外观既有带道具的 _Model 又有独立角色本体时，默认展示本体，保留两份物理入口。
+    if sec_id == "characters" and deduped[0][2] == "alt" and primary_ent["name"].endswith("_Model"):
+        primary_ent = next((m for _, _, tag, m in deduped
+                            if tag == "bare" and m["name"] == primary_ent["name"] + "_Chara"), primary_ent)
     if sec_id == "characters":
         short, en, full, localized = display_info(gkey)
     elif sec_id == "npcs":
@@ -154,6 +158,8 @@ def build_entity(adapter, catalog, version, sec_id, gkey, deduped, actions, clip
                 form += "（共用基础模型）"
             kind = "mech" if rig == "sam" else "form" if form else "actor"
             v_label = form if tag == "shared" else variant_label(code, var, tag)
+            if tag == "alt" and ent["name"] + "_Chara" == primary_ent["name"]:
+                v_label += " · 含道具网格"
         else:
             if sec_id == "enemies":
                 kind = _enemy_kind(ent["name"])

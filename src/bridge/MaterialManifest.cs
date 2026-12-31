@@ -54,6 +54,7 @@ internal static partial class ServeEngine
 
         public void ReadMaterials(GameObject root, JsonElement request, Game game)
         {
+            int emptyParts = 0;
             LodOnly = true;
             foreach (var renderer in ModelRenderers(root, this))
             {
@@ -61,6 +62,10 @@ internal static partial class ServeEngine
                 var mesh = renderer is SkinnedMeshRenderer skin ? skin.m_Mesh : owner?.m_MeshFilter?.m_Mesh;
                 if (mesh != null && mesh.TryGet(out _))
                 {
+                    if (game.Type == GameType.SR && (root.m_Name.StartsWith("Avatar_", StringComparison.Ordinal) ||
+                        root.m_Name.StartsWith("NPC_Avatar_", StringComparison.Ordinal)) &&
+                        owner?.m_Name is "Body" or "Body_01" or "Body_02" or "Hair" or "Hair_00" or "Hair_01" or "Face" &&
+                        renderer.m_Materials.All(p => p == null || p.m_PathID == 0)) emptyParts++;
                     Meshes++;
                     if (renderer is SkinnedMeshRenderer { m_Bones.Count: > 0 }) Skins++;
                     LodOnly &= LodPathRe.IsMatch(owner?.m_Name ?? "");
@@ -72,11 +77,15 @@ internal static partial class ServeEngine
                     else Unresolved++;
                 }
             }
+            // 动态换装可能只剩眼影或特效材质，不能据此把空的脸、发、身体判为正常。
+            if (Resolved.Count != 0) Unresolved += emptyParts;
             var slots = ReadNames(request, "texture_slots");
             var properties = ReadNames(request, "material_properties");
+            static string ShaderCab(Material mat) => mat.m_Shader.m_FileID == 0
+                ? mat.assetsFile.fileName : ExternalCab(mat.assetsFile, mat.m_Shader);
             var shaderNames = game.Type.IsSRGroup()
                 ? SrShaderNames.Read(game, index, Resolved.Where(m => m.m_Shader != null)
-                    .Select(m => (ExternalCab(m.assetsFile, m.m_Shader), m.m_Shader.m_PathID)))
+                    .Select(m => (ShaderCab(m), m.m_Shader.m_PathID)))
                 : null;
             foreach (var mat in Resolved)
             {
@@ -86,7 +95,7 @@ internal static partial class ServeEngine
                 int missing = 0;
                 if (mat.m_Shader is { m_PathID: not 0 } ptr && !ptr.TryGet(out _))
                 {
-                    if (shaderNames != null && shaderNames.TryGetValue((ExternalCab(mat.assetsFile, ptr), ptr.m_PathID), out var shader))
+                    if (shaderNames != null && shaderNames.TryGetValue((ShaderCab(mat), ptr.m_PathID), out var shader))
                         hints["shader"] = shader;
                     else missing++;
                 }

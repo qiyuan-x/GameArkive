@@ -6,7 +6,43 @@ import { canExport } from './formats.mjs';
 let mediaRevision = 0;
 let mediaViewer = null;
 
+// PNG 的 A 也可能是效果遮罩。2D canvas 会预乘并丢失 A=0 的 RGB，
+// 用同一个非预乘 WebGL2 上下文复制颜色；原图地址、授权和导出保持不变。
+let rgbContext;
+export function showTextureRgb(img, limit) {
+  if (!img.isConnected || !img.naturalWidth || !img.naturalHeight) return false;
+  const gl = rgbContext ??= document.createElement('canvas').getContext('webgl2', { alpha: false, antialias: false });
+  if (!gl || gl.isContextLost()) return false;
+  const w = img.naturalWidth, h = img.naturalHeight;
+  const scale = Math.min(1, limit / Math.max(w, h));
+  gl.canvas.width = Math.max(1, Math.round(w * scale));
+  gl.canvas.height = Math.max(1, Math.round(h * scale));
+  const texture = gl.createTexture(), frame = gl.createFramebuffer();
+  try {
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, frame);
+    gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    if (gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) return false;
+    gl.blitFramebuffer(0, h, w, 0, 0, 0, gl.canvas.width, gl.canvas.height, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+    if (gl.getError() !== gl.NO_ERROR) return false;
+    const view = document.createElement('canvas');
+    view.width = gl.canvas.width;
+    view.height = gl.canvas.height;
+    view.className = 'rgb-preview';
+    view.setAttribute('aria-label', img.alt);
+    view.getContext('2d').drawImage(gl.canvas, 0, 0);
+    img.after(view);
+    img.hidden = true;
+    return true;
+  } finally {
+    gl.deleteFramebuffer(frame);
+    gl.deleteTexture(texture);
+  }
+}
+
 function closeMediaViewer() {
+  $('lightbox-img')?.parentElement?.querySelector('.rgb-preview')?.remove();
   mediaViewer?.close();
   mediaViewer = null;
 }
@@ -71,7 +107,9 @@ export function openTexLightbox(tex) {
   const img = $('lightbox-img');
   img.onload = () => {
     if (state.lightboxData === tex) {
-      $('lightbox-meta').textContent = `${tex.kind} · ${img.naturalWidth} × ${img.naturalHeight} · ${formatBytes(tex.bytes)}`;
+      const rgb = tex.previewRgb && showTextureRgb(img, 4096);
+      const hint = rgb ? ' · RGB 预览，导出保留原图' : '';
+      $('lightbox-meta').textContent = `${tex.kind} · ${img.naturalWidth} × ${img.naturalHeight} · ${formatBytes(tex.bytes)}${hint}`;
     }
   };
   img.src = tex.url;

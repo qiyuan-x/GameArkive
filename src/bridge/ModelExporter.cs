@@ -146,6 +146,7 @@ internal static partial class ServeEngine
             // 1) 提前收集模型子树使用的全部材质并备份 m_TexEnvs；
             //    在 ModelConverter 构造期间临时清空 m_TexEnvs，跳过其单线程同步 ConvertToStream 转图，
             //    同时完整保留原生 Mesh、Material 与 Submesh->Material 绑定。
+            using var art = BindSrArt(curModel, game, cabIndex);
             report.ReadMaterials(curModel, req, game);
             var usedMats = report.Resolved;
             var savedTexEnvs = new List<(Material mat, List<KeyValuePair<string, UnityTexEnv>> envs)>(usedMats.Count);
