@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -23,6 +23,55 @@ PROGRESS_RE = re.compile(rb"^PROGRESS\s+(\d+)/(\d+)\s+(\d+)")
 PHASE_RE = re.compile(rb"^PHASE\s+(\S+)")
 SCAN_SCHEMA = 2
 MESH_SCHEMA = 1
+
+
+def _verify_removed(root: Path, source: str) -> None:
+    """目录遍历可能跳过不可读项。只有明确缺失才允许删除旧映射。"""
+    relative = Path(source)
+    error = f"SOURCE_INCOMPLETE: 无法确认资源包已删除：{source}"
+    if relative.anchor or ".." in relative.parts:
+        raise RuntimeError(error)
+    path = root
+    try:
+        for part in relative.parts:
+            path /= part
+            if is_reparse(path):
+                break
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(error) from exc
+    raise RuntimeError(error)
+
+
+def _scan_outcomes(raw: dict, requested: list[str]) -> tuple[dict, set[str]]:
+    rows = raw.get("source_states")
+    if not isinstance(rows, list):
+        raise RuntimeError("SOURCE_INCOMPLETE: 缺少逐源状态，请重新编译 Bridge。")
+    counts = Counter(item["Source"].replace("\\", "/") for item in raw.get("AssetEntries", []))
+    outcomes = {}
+    failed = set()
+    for row in rows:
+        source = row["source"].replace("\\", "/")
+        status = row["status"]
+        if source in outcomes:
+            raise RuntimeError(f"SOURCE_INCOMPLETE: 重复的资源包状态：{source}")
+        row["source"] = source
+        outcomes[source] = row
+        if status in ("failed", "partial"):
+            failed.add(source)
+        elif (status != ("ok" if counts[source] else "ok_empty") or row.get("error")
+              or row.get("serialized_files", 0) <= 0 or row.get("matched") != counts[source]):
+            raise RuntimeError(f"SOURCE_INCOMPLETE: 资源包解析状态不一致：{source}")
+    reported = {s.replace("\\", "/") for s in raw.get("FailedSources", [])}
+    if outcomes.keys() != set(requested) or not reported.issubset(failed):
+        raise RuntimeError("SOURCE_INCOMPLETE: 扫描状态与请求或失败清单不一致。")
+    return outcomes, failed
+
+
+def _offset(value: str | int) -> str | int:
+    # 保留旧版安全范围内的数字；新协议和超出安全范围的旧数字都用十进制字符串。
+    return value if type(value) is int and abs(value) < 2**53 else str(int(value))
 
 
 def _recent_rate(samples: deque, now: float, done: int) -> float:
@@ -219,6 +268,11 @@ class ScanRunner:
                     candidate = known if known and known.get("root") == str(game_path) and "entries" in known else read_json(saved_catalog)
                 except (OSError, ValueError):
                     pass
+            removed_rel = []
+            if candidate and candidate.get("root") == str(game_path) and candidate.get("adapter") == adapter.id:
+                removed_rel = [rel for rel in candidate.get("files", {}) if rel not in states]
+                for rel in removed_rel:
+                    _verify_removed(game_path, rel)
             upgrade = bool(candidate and candidate.get("scan_schema") != SCAN_SCHEMA)
             if upgrade:
                 scopes_clean = adapter.scan_scopes_for(None)
@@ -257,12 +311,10 @@ class ScanRunner:
                 if old_files == states and not retry and cached.get("version", "") == version:
                     return {**base_result, "count": len(cached.get("entries", [])), "cached": True, "incremental": False}
                 changed_rel = [rel for rel, st in states.items() if rel in retry or old_files.get(rel) != st]
-                removed_rel = [rel for rel in old_files if rel not in states]
                 use_incremental = (upgrade_mesh and len(changed_rel) < len(states)) or len(changed_rel) <= max(50, len(states) // 2)
                 scan_scopes = adapter.normalize_scopes(list(cached_scopes | set(scopes_clean)))
             else:
                 changed_rel = list(states.keys())
-                removed_rel = []
                 use_incremental = False
                 scan_scopes = scopes_clean
 
@@ -297,7 +349,8 @@ class ScanRunner:
                 raw_data = read_json(raw_out)
                 if raw_data.get("MeshSchema") != MESH_SCHEMA or raw_data.get("ScanSchema") != SCAN_SCHEMA:
                     raise RuntimeError("读取器版本不匹配，请重新编译 Bridge 后更新游戏库。")
-                failed = set(raw_data.get("FailedSources", []))
+                outcomes, failed = _scan_outcomes(raw_data, to_scan_rel)
+                complete = outcomes.keys() - failed
                 if failed and (len(failed) == len(to_scan_rel) or (saved_catalog.exists() and not use_incremental)):
                     raise RuntimeError(f"{len(failed)} 个资源包无法读取，原索引未改动：{min(failed)}")
                 for source in failed:
@@ -310,7 +363,10 @@ class ScanRunner:
                 aux_cabs: dict[str, list[dict]] = {}
 
                 if use_incremental and cached is not None:
-                    dirty = (set(changed_rel) | set(removed_rel)) - failed
+                    dirty = complete.union(removed_rel)
+                    for row in cached.get("source_states", []):
+                        if row["source"] in states:
+                            outcomes.setdefault(row["source"], row)
                     for old_item in cached.get("entries", []):
                         if old_item.get("source") not in dirty:
                             entries[old_item["id"]] = old_item
@@ -322,15 +378,15 @@ class ScanRunner:
                 for pos, item in enumerate(raw_data.get("AssetEntries", [])):
                     if pos % 1024 == 0:
                         self.check_cancelled()
+                    rel_src = str(item["Source"]).replace("\\", "/")
+                    if rel_src not in complete:
+                        continue
                     name = item.get("Name")
                     if not name:
                         continue
                     kind = item["Type"]
                     scope = item.get("Scope", "default")
                     path_id = str(item["PathID"])
-                    rel_src = str(item["Source"]).replace("\\", "/")
-                    if rel_src not in states or rel_src in failed:
-                        continue
                     if not adapter.accept_scanned_entry(name, kind, scope):
                         continue
                     cab = item.get("Cab") or ""
@@ -343,7 +399,7 @@ class ScanRunner:
                         "path_id": path_id,
                         "name": name,
                         "cab": cab,
-                        "offset": int(item.get("Offset", -1)),
+                        "offset": _offset(item.get("Offset", -1)),
                         "comps": int(item.get("Comps", 0)),
                     }
                     if kind == "GameObject":
@@ -363,7 +419,7 @@ class ScanRunner:
                         )
 
                 aux_seen = {
-                    k: {(c["source"], c["offset"]) for c in v}
+                    k: {(c["source"], int(c["offset"])) for c in v}
                     for k, v in aux_cabs.items()
                 }
                 for pos, aux in enumerate(raw_data.get("AuxCabs", [])):
@@ -371,15 +427,18 @@ class ScanRunner:
                         self.check_cancelled()
                     raw_key = str(aux.get("Key", "")).strip()
                     src = str(aux.get("Source", "")).replace("\\", "/")
-                    off = int(aux.get("Offset", -1))
+                    if not raw_key or src not in complete:
+                        continue
+                    off = _offset(aux.get("Offset", -1))
+                    location = (src, int(off))
+                    if location[1] < 0:
+                        continue
                     cab_name = str(aux.get("Cab", "")).strip()
                     rank = int(aux.get("Rank", 1))
-                    if not raw_key or src not in states or src in failed or off < 0:
-                        continue
                     for k in adapter.expand_aux_keys(raw_key):
                         seen_set = aux_seen.setdefault(k, set())
-                        if (src, off) not in seen_set:
-                            seen_set.add((src, off))
+                        if location not in seen_set:
+                            seen_set.add(location)
                             aux_cabs.setdefault(k, []).append({"source": src, "offset": off, "cab": cab_name, "rank": rank})
 
                 history = []
@@ -395,6 +454,7 @@ class ScanRunner:
                     "rules_id": rules_id,
                     "scan_schema": SCAN_SCHEMA,
                     "mesh_schema": MESH_SCHEMA,
+                    "source_states": list(outcomes.values()),
                     "failed_sources": sorted(failed),
                     "revision": stable_id((uid, SCAN_SCHEMA, rules_id, version, sorted(states.items()))),
                     "version": version,

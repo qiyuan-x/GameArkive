@@ -86,13 +86,26 @@ try {
         $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
         [Environment]::SetEnvironmentVariable($key, $buildEnv[$key], 'Process')
     }
+    # 仅从已校验的上游归档取构建工具，不能让 MSBuild 把它探测为运行依赖。
+    $cecil = Join-Path $cacheDir 'Mono.Cecil.dll'
+    Move-Item -LiteralPath (Join-Path $readerBin 'Mono.Cecil.dll') -Destination $cecil
+    Get-ChildItem -LiteralPath $readerBin -File -Filter 'Mono.Cecil.*.dll' | Remove-Item -Force
+    Remove-Item -LiteralPath (Join-Path $readerBin 'CNKeys.json') -Force
+    $policy = Join-Path $cacheDir 'policy'
+    dotnet build $bridgeProject -c Release --nologo -v:minimal --disable-build-servers `
+        --artifacts-path (Join-Path $cacheDir 'policy-artifacts') -o $policy `
+        -p:BuildReaderPolicy=true "-p:CecilPath=$cecil"
+    if ($LASTEXITCODE -ne 0) { throw '读取器构建工具编译失败。' }
+
     Write-Host '正在编译 GameArkive.Bridge...'
     dotnet publish $bridgeProject -c Release --no-self-contained -o $readerBin `
         --artifacts-path (Join-Path $cacheDir 'artifacts') "-p:Version=$version" `
-        --nologo -v:minimal "-p:ReaderBin=$readerBin" -p:DebugType=None -p:DebugSymbols=false --disable-build-servers
+        --nologo -v:minimal -clp:Summary "-p:ReaderBin=$readerBin" -p:DebugType=None -p:DebugSymbols=false --disable-build-servers
     if ($LASTEXITCODE -ne 0) {
         throw "Bridge 编译失败，退出码: $LASTEXITCODE"
     }
+    dotnet (Join-Path $policy 'ReaderPolicy.dll') $readerBin
+    if ($LASTEXITCODE -ne 0) { throw '读取器写入策略应用失败。' }
 }
 finally {
     foreach ($key in $previous.Keys) {

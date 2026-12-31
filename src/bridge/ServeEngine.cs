@@ -1,4 +1,5 @@
 using AnimeStudio;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 
@@ -54,9 +55,11 @@ internal static partial class ServeEngine
                     continue;
                 }
 
-                var reqGame = root.TryGetProperty("game_type", out var gtEl) && gtEl.ValueKind == JsonValueKind.String
-                    ? GameResolver.Resolve(gtEl.GetString())
+                var reqGame = root.TryGetProperty("game_type", out var gtEl)
+                    ? GameResolver.Resolve(gtEl.ValueKind == JsonValueKind.String ? gtEl.GetString() : null)
                     : defaultGame;
+                if (reqGame.Type != defaultGame.Type)
+                    throw new InvalidDataException($"PROFILE_MISMATCH: 会话为 {defaultGame.Type}，请求为 {reqGame.Type}。");
 
                 if (cmd == "export_fbx")
                 {
@@ -103,6 +106,13 @@ internal static partial class ServeEngine
         var hint = _logger?.GetRecentSummary();
         return string.IsNullOrWhiteSpace(hint) ? baseMessage : $"{baseMessage}（底层日志：{hint}）";
     }
+
+    private static long ReadInt64(JsonElement value) => value.ValueKind == JsonValueKind.String
+        ? long.Parse(value.GetString()!, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture)
+        : value.GetInt64();
+
+    private static long ReadOffset(JsonElement req, string prop = "offset") =>
+        req.TryGetProperty(prop, out var value) ? ReadInt64(value) : -1L;
 
     private static string ReadOptionalString(JsonElement req, string prop)
     {

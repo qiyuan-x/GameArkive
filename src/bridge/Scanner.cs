@@ -1,5 +1,6 @@
 using AnimeStudio;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -8,6 +9,33 @@ namespace GameArkive.Bridge;
 
 internal static class Scanner
 {
+    private sealed class SourceLog : ILogger
+    {
+        // AssetsManager 内部也可能并行；ExecutionContext 把当前源传给子任务。
+        public readonly AsyncLocal<SourceErrors?> Current = new();
+
+        public void Log(LoggerEvent level, string message)
+        {
+            if (level != LoggerEvent.Error) return;
+            Current.Value?.Report(message);
+            Console.Error.WriteLine($"[Error] {message}");
+        }
+    }
+
+    private sealed class SourceErrors
+    {
+        private string? _first;
+        public string Error => _first ?? "";
+        public void Report(string message)
+        {
+            var line = message.Split(['\r', '\n'], 2)[0];
+            if (string.IsNullOrWhiteSpace(line)) line = "读取资源包失败。";
+            Interlocked.CompareExchange(ref _first, line.Length > 512 ? line[..512] : line, null);
+        }
+    }
+
+    private sealed record SourceState(string source, string status, int serialized_files, int matched, string error);
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static void BuildIndex(string[] args)
     {
@@ -30,20 +58,21 @@ internal static class Scanner
         foreach (var file in files)
         {
             var rel = Path.GetRelativePath(sourceRoot, file);
-            if (Path.IsPathRooted(rel) || rel == ".." || rel.StartsWith(".." + Path.DirectorySeparatorChar) || !File.Exists(file))
-                throw new InvalidDataException($"资源文件不在游戏目录或已不存在：{file}");
+            if (Path.IsPathRooted(rel) || rel == ".." || rel.StartsWith(".." + Path.DirectorySeparatorChar))
+                throw new InvalidDataException($"资源文件不在游戏目录：{file}");
         }
 
+        var game = GameResolver.Resolve(spec.GameType);
         Directory.CreateDirectory(outputDir);
         Directory.SetCurrentDirectory(outputDir);
-        Logger.Default = new QuietErrorLogger();
+        var logger = new SourceLog();
+        Logger.Default = logger;
         Logger.Flags = LoggerEvent.Error;
 
-        var game = GameResolver.Resolve(spec.GameType);
         var entriesBag = new ConcurrentBag<ScannedEntry>();
         var auxBag = new ConcurrentBag<AuxCabEntry>();
         var cabBag = new ConcurrentBag<ScannedCab>();
-        var failures = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var states = new ConcurrentBag<SourceState>();
 
         int total = files.Length;
         int done = 0;
@@ -72,20 +101,22 @@ internal static class Scanner
             Parallel.ForEach(
                 files,
                 new ParallelOptions { MaxDegreeOfParallelism = threads },
-                () => new AssetsManager { Game = game, Silent = true, SkipProcess = true, ResolveDependencies = false },
+                () => new AssetsManager { Game = game, Silent = false, SkipProcess = true, ResolveDependencies = false },
                 (file, _, mgr) =>
                 {
+                    var relPath = Path.GetRelativePath(sourceRoot, file);
+                    var relPosix = relPath.Replace('\\', '/');
+                    var localEntries = new List<ScannedEntry>();
+                    var localAux = new List<AuxCabEntry>();
+                    var localCabs = new List<ScannedCab>();
+                    var errors = new SourceErrors();
+                    logger.Current.Value = errors;
                     try
                     {
-                        // 底层可能静默跳过被占用的包。先检查可读性，再区分无匹配和读取失败。
-                        File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete).Dispose();
-                        // 适配器已列出完整的包路径。默认重载每次都会遍历同级目录查找分片。
+                        // Silent=true 会关闭进程全局的 Logger.Error，不能用于逐源判断。
                         mgr.LoadFiles([file], mergeSplitAssets: false);
-                        var relPath = Path.GetRelativePath(sourceRoot, file);
-                        var relPosix = relPath.Replace('\\', '/');
-                        var localEntries = new List<ScannedEntry>();
-                        var localAux = new List<AuxCabEntry>();
-                        var localCabs = new List<ScannedCab>();
+                        if (!mgr.assetsFileList.Any(sf => sf.m_Objects.Count != 0))
+                            throw new InvalidDataException("未读取到包含对象的序列化文件。");
 
                         foreach (var sf in mgr.assetsFileList)
                         {
@@ -103,6 +134,8 @@ internal static class Scanner
 
                             foreach (var info in sf.m_Objects)
                             {
+                                if (info.byteStart < 0 || info.byteStart > sf.reader.Length - info.byteSize)
+                                    throw new InvalidDataException($"对象 {info.m_PathID} 超出序列化文件范围。");
                                 var cid = (ClassIDType)info.classID;
 
                                 if (cid == ClassIDType.GameObject && spec.WantGameObjects)
@@ -197,19 +230,27 @@ internal static class Scanner
                             }
                         }
 
-                        foreach (var c in localCabs) cabBag.Add(c);
-                        foreach (var e in localEntries) entriesBag.Add(e);
-                        foreach (var a in localAux) auxBag.Add(a);
-                        if (localEntries.Count > 0) Interlocked.Add(ref matched, localEntries.Count);
+                        if (errors.Error.Length == 0)
+                        {
+                            foreach (var c in localCabs) cabBag.Add(c);
+                            foreach (var e in localEntries) entriesBag.Add(e);
+                            foreach (var a in localAux) auxBag.Add(a);
+                            Interlocked.Add(ref matched, localEntries.Count);
+                        }
                     }
                     catch (Exception ex)
                     {
-                        var source = Path.GetRelativePath(sourceRoot, file);
-                        failures[source] = ex.Message;
-                        Console.Error.WriteLine($"读取失败：{source}：{ex.Message}");
+                        errors.Report(ex.Message);
+                        Console.Error.WriteLine($"读取失败：{relPosix}：{ex.Message}");
                     }
                     finally
                     {
+                        logger.Current.Value = null;
+                        int parsed = mgr.assetsFileList.Count;
+                        string status = errors.Error.Length > 0
+                            ? (parsed > 0 ? "partial" : "failed")
+                            : (localEntries.Count > 0 ? "ok" : "ok_empty");
+                        states.Add(new SourceState(relPosix, status, parsed, localEntries.Count, errors.Error));
                         mgr.Clear();
                         Interlocked.Increment(ref done);
                         ReportProgress(false);
@@ -223,17 +264,20 @@ internal static class Scanner
         Console.WriteLine("PHASE saving");
         Console.Out.Flush();
 
+        var results = states.OrderBy(s => s.source, StringComparer.OrdinalIgnoreCase).ToArray();
         var catalogPath = Path.Combine(outputDir, "catalog.json");
         using (var fs = File.Create(catalogPath))
         using (var writer = new Utf8JsonWriter(fs))
         {
             writer.WriteStartObject();
-            writer.WriteString("GameType", spec.GameType);
+            writer.WriteString("GameType", game.Type.ToString());
             writer.WriteNumber("ScanSchema", 2);
             writer.WriteNumber("MeshSchema", 1);
+            writer.WritePropertyName("source_states");
+            JsonSerializer.Serialize(writer, results);
             writer.WriteStartArray("FailedSources");
-            foreach (var failed in failures.Keys.Order(StringComparer.OrdinalIgnoreCase))
-                writer.WriteStringValue(failed.Replace('\\', '/'));
+            foreach (var result in results)
+                if (result.status is "failed" or "partial") writer.WriteStringValue(result.source);
             writer.WriteEndArray();
             writer.WriteStartArray("AssetEntries");
             foreach (var e in entriesBag)
@@ -241,11 +285,11 @@ internal static class Scanner
                 writer.WriteStartObject();
                 writer.WriteString("Name", e.Name);
                 writer.WriteString("Source", e.Source);
-                writer.WriteNumber("PathID", e.PathID);
+                writer.WriteString("PathID", e.PathID.ToString(CultureInfo.InvariantCulture));
                 writer.WriteString("Type", e.Type);
                 writer.WriteString("Scope", e.Scope);
                 writer.WriteString("Cab", e.Cab);
-                writer.WriteNumber("Offset", e.Offset);
+                writer.WriteString("Offset", e.Offset.ToString(CultureInfo.InvariantCulture));
                 writer.WriteNumber("Comps", e.Comps);
                 if (e.MeshStatus != null) writer.WriteString("MeshStatus", e.MeshStatus);
                 if (e.MeshStatus == "separate") writer.WriteBoolean("NeedsMesh", true);
@@ -276,7 +320,7 @@ internal static class Scanner
                 writer.WriteStartObject();
                 writer.WriteString("Key", a.Key);
                 writer.WriteString("Source", a.Source);
-                writer.WriteNumber("Offset", a.Offset);
+                writer.WriteString("Offset", a.Offset.ToString(CultureInfo.InvariantCulture));
                 writer.WriteString("Cab", a.Cab);
                 writer.WriteNumber("Rank", a.Rank);
                 writer.WriteEndObject();
@@ -295,10 +339,11 @@ internal static class Scanner
                     removePaths.Add(trimmed.Replace('/', Path.DirectorySeparatorChar));
             }
         }
-        foreach (var file in files)
+        foreach (var result in results)
         {
-            var source = Path.GetRelativePath(sourceRoot, file);
-            if (!failures.ContainsKey(source)) removePaths.Add(source);
+            var source = result.source.Replace('/', Path.DirectorySeparatorChar);
+            if (result.status is "ok" or "ok_empty") removePaths.Add(source);
+            else removePaths.Remove(source); // 失败优先于调用方给出的删除清单。
         }
 
         CabMapLookup.WriteCabMap(sourceRoot, outputDir, "catalog", existingMapBin, removePaths, cabBag);
@@ -341,7 +386,7 @@ internal static class Scanner
             clip = null;
         }
         clip ??= AnimationReader.TryFallback(sf, info, game);
-        if (clip == null) return (0f, 0, 0, 0);
+        if (clip == null) throw new InvalidDataException($"无法读取动画对象 {info.m_PathID}。");
 
         var muscle = clip.m_MuscleClip;
         float duration = muscle != null ? MathF.Max(0f, muscle.m_StopTime - muscle.m_StartTime) : 0f;
@@ -385,72 +430,52 @@ internal static class Scanner
         return (duration, tracks, coreBones, frames);
     }
 
-    private static string ReadNamedObjectName(SerializedFile sf, ObjectInfo info)
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    private static string ReadNamedObjectName(SerializedFile sf, ObjectInfo info, long start = 0)
     {
-        try
-        {
-            var reader = sf.reader;
-            reader.Position = info.byteStart;
-            if (info.byteSize < 4) return "";
-            int len = reader.ReadInt32();
-            if (len <= 0 || len > 512 || 4 + len > info.byteSize) return "";
-            return Encoding.UTF8.GetString(reader.ReadBytes(len));
-        }
-        catch { return ""; }
+        var reader = sf.reader;
+        if (start == 0) start = info.byteStart;
+        long remaining = info.byteStart + info.byteSize - start;
+        if (remaining < 4) throw new InvalidDataException($"对象 {info.m_PathID} 名称被截断。");
+        reader.Position = start;
+        int length = reader.ReadInt32();
+        if (length < 0 || length > 1 << 20 || length > remaining - 4)
+            throw new InvalidDataException($"对象 {info.m_PathID} 名称长度无效。");
+        var bytes = reader.ReadBytes(length);
+        if (bytes.Length != length) throw new EndOfStreamException();
+        return StrictUtf8.GetString(bytes);
     }
 
     private static (int, int) ReadSpriteSize(SerializedFile sf, ObjectInfo info, Game game)
     {
         // Sprite 的逻辑矩形紧随 NamedObject 名称，图集裁剪矩形可能更小。
-        try
-        {
-            var r = new ObjectReader(sf.reader, sf, info, game);
-            r.Reset();
-            _ = r.ReadAlignedString();
-            if (r.BytesLeft() < 16) return (0, 0);
-            r.Position += 8;
-            var width = r.ReadSingle();
-            var height = r.ReadSingle();
-            if (width is > 0 and <= 65536 && height is > 0 and <= 65536)
-                return ((int)MathF.Ceiling(width), (int)MathF.Ceiling(height));
-        }
-        catch (IOException) { }
-        return (0, 0);
+        var r = new ObjectReader(sf.reader, sf, info, game);
+        r.Reset();
+        _ = r.ReadAlignedString();
+        if (r.BytesLeft() < 16) throw new InvalidDataException("Sprite 矩形被截断。");
+        r.Position += 8;
+        var width = r.ReadSingle();
+        var height = r.ReadSingle();
+        return width is > 0 and <= 65536 && height is > 0 and <= 65536
+            ? ((int)MathF.Ceiling(width), (int)MathF.Ceiling(height)) : (0, 0);
     }
 
-    // 同名资源可能同时有图标、预览和大图。只读取纹理元数据，不解码像素。
     private static (int, int) ReadTextureSize(SerializedFile sf, ObjectInfo info, Game game)
     {
-        try
-        {
-            var texture = new Texture2D(new ObjectReader(sf.reader, sf, info, game));
-            return (texture.m_Width, texture.m_Height);
-        }
-        catch
-        {
-            // 旧版或特殊格式仍保留名称与位置，预览时再尝试读取。
-            return (0, 0);
-        }
+        var texture = new Texture2D(new ObjectReader(sf.reader, sf, info, game));
+        return (texture.m_Width, texture.m_Height);
     }
 
     private static (string name, int comps) ReadGameObjectNameAndComps(SerializedFile sf, ObjectInfo info)
     {
-        try
-        {
-            var reader = sf.reader;
-            reader.Position = info.byteStart;
-            if (info.byteSize < 12) return ("", 0);
-            int compCount = reader.ReadInt32();
-            if (compCount < 0 || compCount > 10000) return ("", 0);
-            bool isNewUnity = sf.version.Length >= 2 && (sf.version[0] > 5 || (sf.version[0] == 5 && sf.version[1] >= 5));
-            int stride = isNewUnity ? 12 : 16;
-            long namePos = info.byteStart + 4 + (long)compCount * stride + 4;
-            if (namePos + 4 > info.byteStart + info.byteSize) return ("", compCount);
-            reader.Position = namePos;
-            int len = reader.ReadInt32();
-            if (len <= 0 || len > 512 || namePos + 4 + len > info.byteStart + info.byteSize) return ("", compCount);
-            return (Encoding.UTF8.GetString(reader.ReadBytes(len)), compCount);
-        }
-        catch { return ("", 0); }
+        var reader = sf.reader;
+        reader.Position = info.byteStart;
+        if (info.byteSize < 12) throw new InvalidDataException("GameObject 被截断。");
+        int count = reader.ReadInt32();
+        if (count < 0) throw new InvalidDataException("GameObject 组件数量无效。");
+        bool isNewUnity = sf.version.Length >= 2 && (sf.version[0] > 5 || (sf.version[0] == 5 && sf.version[1] >= 5));
+        int stride = isNewUnity ? 12 : 16;
+        return (ReadNamedObjectName(sf, info, info.byteStart + 8 + (long)count * stride), count);
     }
 }

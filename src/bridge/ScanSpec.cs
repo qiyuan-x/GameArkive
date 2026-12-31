@@ -7,7 +7,7 @@ namespace GameArkive.Bridge;
 internal sealed class ScanSpecDto
 {
     [JsonPropertyName("game_type")]
-    public string GameType { get; set; } = "Normal";
+    public JsonElement GameType { get; set; }
 
     [JsonPropertyName("core_body_paths")]
     public string[] CoreBodyPaths { get; set; } = [];
@@ -166,7 +166,7 @@ internal sealed class CompiledScanSpec
 
     public CompiledScanSpec(ScanSpecDto dto)
     {
-        GameType = string.IsNullOrWhiteSpace(dto.GameType) ? "Normal" : dto.GameType.Trim();
+        GameType = dto.GameType.ValueKind == JsonValueKind.String ? dto.GameType.GetString()!.Trim() : "";
         CoreBodyPaths = dto.CoreBodyPaths;
         var compiled = (dto.Rules ?? new()).Select(r => new CompiledRule(r)).ToArray();
         GameObjectRules = compiled.Where(r => r.Types.Contains("GameObject")).ToArray();

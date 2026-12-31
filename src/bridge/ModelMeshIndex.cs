@@ -95,7 +95,8 @@ internal sealed class ModelMeshIndex(SerializedFile file, Game game, CompiledAux
         catch (Exception ex) when (ex is IOException or KeyNotFoundException or ArgumentException
                                   or InvalidOperationException or IndexOutOfRangeException or OverflowException)
         {
-            // 不支持的序列化布局保留至预览时解析，不因元数据探测失败误删整包。
+            // 保留 unknown 诊断，但不能把解析异常的包发布为完整结果。
+            Logger.Error($"模型 {root.m_PathID} 网格元数据读取失败：{ex.Message}");
             return ("unknown", null);
         }
     }

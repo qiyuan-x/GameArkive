@@ -45,7 +45,7 @@ internal static partial class ServeEngine
             foreach (var item in auxEl.EnumerateArray())
             {
                 var rel = item.GetProperty("source").GetString();
-                var off = item.GetProperty("offset").GetInt64();
+                var off = ReadInt64(item.GetProperty("offset"));
                 if (!string.IsNullOrEmpty(rel) && off >= 0)
                 {
                     var full = Path.GetFullPath(Path.Combine(gameRoot, rel));

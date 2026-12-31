@@ -4,19 +4,29 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Text;
+using System.Text.Json;
 
 namespace GameArkive.Bridge;
 
 internal static class GameResolver
 {
+    internal static readonly GameType[] Profiles = [
+        GameType.Normal, GameType.ZZZ, GameType.SR, GameType.GI, GameType.BH3, GameType.TOT,
+        GameType.ArknightsEndfield, GameType.LoveAndDeepspace, GameType.PGR_GLB_KR,
+        GameType.PGR_CN_JP_TW, GameType.RewindingCadence, GameType.AzurPromiliaCBT2
+    ];
+
     public static Game Resolve(string? gameTypeName)
     {
-        if (!string.IsNullOrWhiteSpace(gameTypeName) &&
-            Enum.TryParse<GameType>(gameTypeName.Trim(), ignoreCase: true, out var parsed))
-        {
-            return GameManager.GetGame(parsed);
-        }
-        return GameManager.GetGame(GameType.Normal);
+        var name = gameTypeName?.Trim();
+        if (!Enum.TryParse<GameType>(name, true, out var parsed) || !Profiles.Contains(parsed) ||
+            !string.Equals(parsed.ToString(), name, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"PROFILE_MISMATCH: 未声明的游戏类型 '{name}'。");
+
+        var matches = GameManager.GetGames().Where(game => game.Type == parsed).ToArray();
+        if (matches.Length != 1)
+            throw new InvalidDataException($"PROFILE_MISMATCH: {parsed} 的登记数为 {matches.Length}，应为 1。");
+        return matches[0];
     }
 }
 
@@ -77,9 +87,25 @@ internal static class Program
 
         try
         {
-            if (args.Length >= 1 && args[0] == "games")
+            // 原版 DLL 没有指向 ReaderIo 的引用。必须在首次触发 GameManager 之前拒绝。
+            if (!typeof(AssetsManager).Assembly.GetReferencedAssemblies().Any(
+                    name => name.Name == typeof(ReaderIo).Assembly.GetName().Name))
+                throw new InvalidDataException("读取器未应用写入隔离策略，请重新构建。");
+            if (args.Length == 1 && args[0] is "games" or "selftest")
             {
-                Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(Enum.GetNames<GameType>()));
+                var profiles = GameResolver.Profiles.ToDictionary(p => p.ToString(),
+                    p => (int)GameResolver.Resolve(p.ToString()).Type);
+                if (args[0] == "games")
+                {
+                    Console.WriteLine(JsonSerializer.Serialize(profiles.Keys));
+                    return 0;
+                }
+                CabMapLookup.ValidateBindings();
+                SrAnimationReader.ValidateBindings();
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    ok = true, profiles, bindings = new { CabMapLookup = true, SrAnimationReader = true }
+                }));
                 return 0;
             }
             if (args.Length >= 5 && args[0] == "index")
@@ -89,15 +115,17 @@ internal static class Program
             }
             if (args.Length >= 3 && args[0] == "serve")
             {
-                var gameType = args.Length >= 4 ? args[3] : "Normal";
+                var gameType = args.Length >= 4 ? args[3] : "";
                 ServeEngine.RunServeLoop(args[1], args[2], gameType);
                 return 0;
             }
             throw new ArgumentException(
-                "用法：Bridge index <gameRoot> <fileList> <outDir> <specJson> [oldMap] [removeList] | Bridge serve <gameRoot> <mapBin> [gameType]");
+                "用法：Bridge games | selftest | index <gameRoot> <fileList> <outDir> <specJson> [oldMap] [removeList] | serve <gameRoot> <mapBin> <gameType>");
         }
         catch (Exception ex)
         {
+            if (args.FirstOrDefault() == "selftest")
+                Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = ex.GetBaseException().Message }));
             Console.Error.WriteLine(ex);
             Console.Error.WriteLine(ex.Message);
             return 1;

@@ -13,9 +13,17 @@ namespace GameArkive.Bridge;
 /// </summary>
 internal static class SrAnimationReader
 {
-    private static readonly FieldInfo? BuildTypeField = typeof(AnimeStudio.Object).GetField(
-        "buildType",
-        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+    private static readonly FieldInfo BuildTypeField = AnimeStudioBindings.Field<BuildType>(
+        typeof(AnimeStudio.Object), "buildType", BindingFlags.Instance);
+
+    internal static void ValidateBindings()
+    {
+        var clip = (AnimationClip)RuntimeHelpers.GetUninitializedObject(typeof(AnimationClip));
+        var buildType = new BuildType("f");
+        BuildTypeField.SetValue(clip, buildType);
+        if (!ReferenceEquals(BuildTypeField.GetValue(clip), buildType))
+            throw new InvalidOperationException("AnimationClip.buildType 绑定无效。");
+    }
 
     public static AnimationClip? TryReadMissingClip(AssetsManager mgr, string clipPath, long clipId, string? cab)
     {
@@ -113,7 +121,7 @@ internal static class SrAnimationReader
             ac.reader = r;
             ac.m_PathID = oi.m_PathID;
             ac.version = sf.version;
-            BuildTypeField?.SetValue(ac, sf.buildType);
+            BuildTypeField.SetValue(ac, sf.buildType);
             ac.platform = sf.m_TargetPlatform;
             ac.type = ClassIDType.AnimationClip;
             ac.serializedType = oi.serializedType;
@@ -233,7 +241,7 @@ internal static class SrAnimationReader
             if (remaining < 0) return null;
             return ac;
         }
-        catch
+        catch (Exception ex) when (ex is not TypeInitializationException and not MemberAccessException)
         {
             return null;
         }

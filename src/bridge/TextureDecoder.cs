@@ -1,7 +1,6 @@
 using AnimeStudio;
 using SkiaSharp;
 using System.Collections.Concurrent;
-using System.Globalization;
 using System.Text.Json;
 
 namespace GameArkive.Bridge;
@@ -67,8 +66,8 @@ internal static partial class ServeEngine
         var modelRel = req.GetProperty("model_source").GetString()!;
         var modelCab = ReadOptionalString(req, "model_cab");
         var modelPath = Path.GetFullPath(Path.Combine(gameRoot, modelRel));
-        var modelId = long.Parse(req.GetProperty("model_id").GetString()!, CultureInfo.InvariantCulture);
-        var modelOffset = req.TryGetProperty("model_offset", out var mo) ? mo.GetInt64() : -1L;
+        var modelId = ReadInt64(req.GetProperty("model_id"));
+        var modelOffset = ReadOffset(req, "model_offset");
         var outDir = Path.GetFullPath(req.GetProperty("output_dir").GetString()!);
         var lowPriority = !req.TryGetProperty("low_priority", out var lp) || lp.GetBoolean();
         var maxDop = lowPriority
@@ -76,7 +75,6 @@ internal static partial class ServeEngine
             : Math.Max(2, Environment.ProcessorCount);
 
         var auxOffsets = ReadAuxOffsets(req, gameRoot, false, cabIndex);
-        cabIndex.EnsureLoaded();
         Directory.CreateDirectory(outDir);
 
         var plan = DiscoverModel(game, cabIndex, modelPath, modelId, modelOffset, auxOffsets, modelCab,

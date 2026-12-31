@@ -133,10 +133,23 @@ def verify(folder: Path, stage: Path) -> None:
     runtime = str(app / "runtime")
     env = dict(os.environ, DOTNET_ROOT=runtime, DOTNET_ROOT_X64=runtime, DOTNET_ROLL_FORWARD="Major",
                TEMP=str(stage), TMP=str(stage), DOTNET_CLI_HOME=str(stage))
-    output = subprocess.check_output([app / f"readers/AnimeStudio/bin/{BRIDGE}.exe", "games"],
-                                     cwd=stage, env=env, timeout=30)
+    reader = app / "readers/AnimeStudio/bin"
+    exe = reader / f"{BRIDGE}.exe"
+    if list(reader.glob("Mono.Cecil*")):
+        raise RuntimeError("便携包包含读取器构建工具")
+
+    def reader_snapshot():
+        return {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in reader.rglob("*")}
+
+    before = reader_snapshot()
+    output = subprocess.check_output([exe, "games"], cwd=stage, env=env, timeout=30)
     if "ZZZ" not in json.loads(output):
         raise RuntimeError("内置读取器未返回预期的游戏列表")
+    result = subprocess.check_output([exe, "selftest"], cwd=stage, env=env, timeout=30)
+    if json.loads(result).get("ok") is not True:
+        raise RuntimeError("内置读取器自检失败")
+    if reader_snapshot() != before:
+        raise RuntimeError("内置读取器验证期间修改了程序目录")
 
 
 def main():

@@ -1,6 +1,5 @@
 using AnimeStudio;
 using SkiaSharp;
-using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -27,8 +26,8 @@ internal static partial class ServeEngine
         var modelRel = req.GetProperty("model_source").GetString()!;
         var modelCab = ReadOptionalString(req, "model_cab");
         var modelPath = Path.GetFullPath(Path.Combine(gameRoot, modelRel));
-        var modelId = long.Parse(req.GetProperty("model_id").GetString()!, CultureInfo.InvariantCulture);
-        var modelOffset = req.TryGetProperty("model_offset", out var mo) ? mo.GetInt64() : -1L;
+        var modelId = ReadInt64(req.GetProperty("model_id"));
+        var modelOffset = ReadOffset(req, "model_offset");
 
         var clipCab = ReadOptionalString(req, "clip_cab");
         var baseCab = ReadOptionalString(req, "base_clip_cab");
@@ -39,8 +38,8 @@ internal static partial class ServeEngine
         if (req.TryGetProperty("clip_source", out var cs) && cs.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(cs.GetString()))
         {
             clipPath = Path.GetFullPath(Path.Combine(gameRoot, cs.GetString()!));
-            clipId = long.Parse(req.GetProperty("clip_id").GetString()!, CultureInfo.InvariantCulture);
-            clipOffset = req.TryGetProperty("clip_offset", out var co) ? co.GetInt64() : -1L;
+            clipId = ReadInt64(req.GetProperty("clip_id"));
+            clipOffset = ReadOffset(req, "clip_offset");
         }
 
         string? baseClipPath = null;
@@ -49,8 +48,8 @@ internal static partial class ServeEngine
         if (req.TryGetProperty("base_clip_source", out var bcs) && bcs.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(bcs.GetString()))
         {
             baseClipPath = Path.GetFullPath(Path.Combine(gameRoot, bcs.GetString()!));
-            baseClipId = long.Parse(req.GetProperty("base_clip_id").GetString()!, CultureInfo.InvariantCulture);
-            baseClipOffset = req.TryGetProperty("base_clip_offset", out var bco) ? bco.GetInt64() : -1L;
+            baseClipId = ReadInt64(req.GetProperty("base_clip_id"));
+            baseClipOffset = ReadOffset(req, "base_clip_offset");
         }
 
         var extraClipRefs = new List<ClipRef>();
@@ -59,12 +58,11 @@ internal static partial class ServeEngine
             foreach (var item in ecEl.EnumerateArray())
             {
                 var srcRel = item.TryGetProperty("source", out var sEl) ? sEl.GetString() : null;
-                var idStr = item.TryGetProperty("id", out var iEl) ? iEl.GetString() : null;
-                if (string.IsNullOrWhiteSpace(srcRel) || string.IsNullOrWhiteSpace(idStr)) continue;
+                if (string.IsNullOrWhiteSpace(srcRel) || !item.TryGetProperty("id", out var id)) continue;
                 var fullSrc = Path.GetFullPath(Path.Combine(gameRoot, srcRel));
                 if (!File.Exists(fullSrc)) { cabIndex.RecordMissing(fullSrc); continue; }
-                var eid = long.Parse(idStr, CultureInfo.InvariantCulture);
-                var eoff = item.TryGetProperty("offset", out var oEl) ? oEl.GetInt64() : -1L;
+                var eid = ReadInt64(id);
+                var eoff = ReadOffset(item);
                 extraClipRefs.Add(new ClipRef(fullSrc, eid, eoff, ReadOptionalString(item, "cab")));
             }
         }
@@ -88,7 +86,6 @@ internal static partial class ServeEngine
         long tIndex = 0, tDeps = 0, tConvert = 0, tTex = 0, tFbx = 0;
 
         EmitProgress("读取模型…", 12);
-        cabIndex.EnsureLoaded();
         Directory.CreateDirectory(outDir);
         tIndex = sw.ElapsedMilliseconds;
 
@@ -394,8 +391,8 @@ internal static partial class ServeEngine
     {
         var rel = req.GetProperty("source").GetString()!;
         var fullPath = Path.GetFullPath(Path.Combine(gameRoot, rel));
-        var pathId = long.Parse(req.GetProperty("path_id").GetString()!, CultureInfo.InvariantCulture);
-        var offset = req.TryGetProperty("offset", out var offEl) ? offEl.GetInt64() : -1L;
+        var pathId = ReadInt64(req.GetProperty("path_id"));
+        var offset = ReadOffset(req);
         var outputPng = Path.GetFullPath(req.GetProperty("output").GetString()!);
         var cab = ReadOptionalString(req, "cab");
 

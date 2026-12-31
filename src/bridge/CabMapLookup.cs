@@ -1,6 +1,9 @@
 using AnimeStudio;
 using System.Collections.Concurrent;
 using System.Reflection;
+using System.Text;
+using CabEntries = System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<(string fullPath, long offset)>>;
+using CabTable = System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<AnimeStudio.AssetsHelper.Entry>>;
 
 namespace GameArkive.Bridge;
 
@@ -11,18 +14,35 @@ namespace GameArkive.Bridge;
 internal sealed class CabMapLookup
 {
     private readonly string _gameRoot;
-    private string? _mapBin;
-    private bool _loaded;
-    private Dictionary<string, List<(string fullPath, long offset)>> _entries = new(StringComparer.OrdinalIgnoreCase);
+    private CabEntries _entries = new(StringComparer.OrdinalIgnoreCase);
 
-    private readonly FieldInfo _offsetsField;
+    private static readonly FieldInfo OffsetsField = AnimeStudioBindings.Field<Dictionary<string, HashSet<long>>>(
+        typeof(AssetsHelper), "Offsets", BindingFlags.Static);
+    private static readonly FieldInfo BaseFolderField = AnimeStudioBindings.Field<string>(
+        typeof(AssetsHelper), "BaseFolder", BindingFlags.Static);
+    private static readonly FieldInfo MapField = AnimeStudioBindings.Field<CabTable>(
+        typeof(AssetsHelper), "CABMap", BindingFlags.Static);
+    private static readonly Action<string> DumpMap = (typeof(AssetsHelper).GetMethod(
+        "DumpCABMap", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic, [typeof(string)])
+        ?? throw new MissingMethodException(typeof(AssetsHelper).FullName, "DumpCABMap(string)"))
+        .CreateDelegate<Action<string>>();
+    private static readonly Func<string, bool> LoadMap = AssetsHelper.LoadCABMap;
+
+    internal static void ValidateBindings()
+    {
+        if (OffsetsField.GetValue(null) is not Dictionary<string, HashSet<long>> ||
+            MapField.GetValue(null) is not CabTable || BaseFolderField.GetValue(null) is not string ||
+            DumpMap == null || LoadMap == null)
+            throw new InvalidOperationException("AssetsHelper CABMap 绑定无效。");
+        var entry = new AssetsHelper.Entry { Path = "test", Offset = 1, Dependencies = [] };
+        if (entry.Path != "test" || entry.Offset != 1 || entry.Dependencies.Count != 0)
+            throw new InvalidOperationException("AssetsHelper.Entry 绑定无效。");
+    }
 
     public CabMapLookup(string gameRoot, string? mapBin)
     {
         _gameRoot = gameRoot;
-        _mapBin = mapBin;
-        const BindingFlags staticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
-        _offsetsField = typeof(AssetsHelper).GetField("Offsets", staticFlags)!;
+        Load(mapBin);
     }
 
     public HashSet<string> StaleIndexSources { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -41,68 +61,83 @@ internal sealed class CabMapLookup
         MissingSources.Add(relative);
     }
 
-    public bool IsLoaded => _loaded;
-    public int Count => _entries.Count;
-
     public void Load(string? mapBin)
     {
-        _mapBin = mapBin;
-        Clear();
-        EnsureLoaded();
+        if (mapBin == null) { Clear(); return; }
+        using var stream = OpenMap(mapBin);
+        var map = new CabEntries(StringComparer.OrdinalIgnoreCase);
+        ReadMap(stream, _gameRoot, map);
+        _entries = map; // 校验成功才替换，reload 失败时仍可使用旧表。
     }
 
     public void Clear()
     {
-        _loaded = false;
         _entries.Clear();
         AssetsHelper.Clear();
     }
 
-    public void EnsureLoaded()
+    private static FileStream OpenMap(string path) =>
+        new(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
+
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    // 增量加载只做校验，不再构造第二份完整索引。
+    private static void ReadMap(FileStream fs, string rootDir, CabEntries? map)
     {
-        if (_loaded || string.IsNullOrEmpty(_mapBin) || !File.Exists(_mapBin)) return;
-
-        var pathPool = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        using var fs = new FileStream(_mapBin, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
-        using var br = new BinaryReader(fs);
-
-        if (fs.Length < 16)
+        using var br = new BinaryReader(fs, StrictUtf8, leaveOpen: true);
+        int Count(int minBytes)
         {
-            _loaded = true;
-            return;
+            int count = br.ReadInt32();
+            if (count < 0 || count > (fs.Length - fs.Position) / minBytes)
+                throw new InvalidDataException("CABMap 计数越界。");
+            return count;
         }
-        br.ReadBytes(9);
-        var binBaseFolder = br.ReadString();
-        var rootDir = !string.IsNullOrWhiteSpace(_gameRoot) ? _gameRoot : binBaseFolder;
-        var cabCount = br.ReadInt32();
-        var map = new Dictionary<string, List<(string fullPath, long offset)>>(Math.Max(16, cabCount), StringComparer.OrdinalIgnoreCase);
 
+        int StringLength()
+        {
+            int length = br.Read7BitEncodedInt();
+            if (length < 0 || length > 1 << 20 || length > fs.Length - fs.Position)
+                throw new InvalidDataException("CABMap 字符串长度越界。");
+            return length;
+        }
+
+        string ReadText()
+        {
+            int length = StringLength();
+            Span<byte> bytes = length <= 256 ? stackalloc byte[length] : new byte[length];
+            fs.ReadExactly(bytes);
+            return StrictUtf8.GetString(bytes);
+        }
+
+        if (br.ReadByte() != 0xff || !br.ReadBytes(6).AsSpan().SequenceEqual("CABMAP"u8) || br.ReadUInt16() != 3)
+            throw new InvalidDataException("CABMap 文件头或版本错误，仅支持 v3。");
+        _ = ReadText(); // 表中旧根目录不参与寻址。
+        int cabCount = Count(20);
+        var pathPool = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < cabCount; i++)
         {
-            var cabName = br.ReadString();
-            var entryCount = br.ReadInt32();
-            var list = new List<(string fullPath, long offset)>(Math.Max(1, entryCount));
+            var cabName = ReadText();
+            int entryCount = Count(14);
+            if (string.IsNullOrWhiteSpace(cabName) || entryCount == 0)
+                throw new InvalidDataException("CABMap 缺少名称或位置。");
+            var list = map == null ? null : new List<(string fullPath, long offset)>(Math.Min(entryCount, 4));
             for (int j = 0; j < entryCount; j++)
             {
-                var relPath = br.ReadString();
+                var relPath = ReadText();
                 var offset = br.ReadInt64();
-                var depCount = br.ReadInt32();
+                int depCount = Count(1);
                 for (int k = 0; k < depCount; k++)
-                {
-                    var len = br.Read7BitEncodedInt();
-                    if (len > 0) fs.Seek(len, SeekOrigin.Current);
-                }
+                    fs.Seek(StringLength(), SeekOrigin.Current);
 
                 if (!pathPool.TryGetValue(relPath, out var fullPath))
                 {
-                    var normRel = relPath.Replace('/', Path.DirectorySeparatorChar);
-                    fullPath = Path.IsPathRooted(normRel)
-                        ? Path.GetFullPath(normRel)
-                        : Path.GetFullPath(Path.Combine(rootDir, normRel));
-                    pathPool[relPath] = fullPath;
+                    fullPath = ResolvePath(rootDir, relPath);
+                    pathPool.Add(relPath, fullPath);
                 }
-                list.Add((fullPath, offset));
+                list?.Add((fullPath, offset));
             }
+
+            if (map == null || list == null) continue;
             if (list.Count > 1)
             {
                 list.Sort((a, b) =>
@@ -115,12 +150,30 @@ internal sealed class CabMapLookup
                     return byPath != 0 ? byPath : a.offset.CompareTo(b.offset);
                 });
             }
-            if (list.Count > 0)
-                map[cabName] = list;
+            if (!map.TryAdd(cabName, list))
+                throw new InvalidDataException($"CABMap 名称重复：{cabName}");
         }
+        if (fs.Position != fs.Length)
+            throw new InvalidDataException("CABMap 包含尾部数据。");
+    }
 
-        _entries = map;
-        _loaded = true;
+    private static string ResolvePath(string root, string relative)
+    {
+        var parts = relative.Split('/', '\\');
+        if (Path.IsPathRooted(relative) || relative.Contains(':') ||
+            parts.Any(part => part.TrimEnd(' ') is "" or "." or ".."))
+            throw new InvalidDataException($"CABMap 路径不在游戏目录内：{relative}");
+        var current = root;
+        foreach (var part in parts)
+        {
+            current = Path.Combine(current, part);
+            // 旧索引允许热更新包已消失，但不能通过目录联接或符号链接越界。
+            var attributes = new FileInfo(current).Attributes;
+            if (attributes == (FileAttributes)(-1)) break;
+            if (attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new InvalidDataException($"CABMap 路径被重定向：{relative}");
+        }
+        return Path.GetFullPath(relative, root);
     }
 
     internal static bool Matches(SerializedFile file, string? source, string? cab) =>
@@ -159,7 +212,6 @@ internal sealed class CabMapLookup
     {
         records = [];
         if (string.IsNullOrWhiteSpace(cabName)) return false;
-        EnsureLoaded();
         if (!_entries.TryGetValue(cabName, out var found) &&
             !_entries.TryGetValue(Path.GetFileName(cabName), out found)) return false;
         // 不改索引本身，热更新过程中包可能消失或重新出现。
@@ -183,7 +235,7 @@ internal sealed class CabMapLookup
             ?? new List<string>(offsetsByFile.Count);
 
         AssetsHelper.ClearOffsets();
-        var offsetsDict = (Dictionary<string, HashSet<long>>)_offsetsField.GetValue(null)!;
+        var offsetsDict = (Dictionary<string, HashSet<long>>)OffsetsField.GetValue(null)!;
         foreach (var kv in offsetsByFile)
         {
             if (kv.Value.Count == 0) continue;
@@ -246,84 +298,44 @@ internal sealed class CabMapLookup
         HashSet<string> removeRelPaths,
         ConcurrentBag<ScannedCab> newCabs)
     {
-        var helperType = typeof(AssetsHelper);
-        var entryType = helperType.GetNestedType("Entry", BindingFlags.Public | BindingFlags.NonPublic)!;
-        var baseField = helperType.GetField("BaseFolder", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)!;
-        var mapField = helperType.GetField("CABMap", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)!;
-        var dumpMethod = helperType.GetMethod("DumpCABMap", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)!;
-        var loadMethod = helperType.GetMethod("LoadCABMap", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, [typeof(string)], null);
-        var pPath = entryType.GetProperty("Path")!;
-        var pOffset = entryType.GetProperty("Offset")!;
-        var pDeps = entryType.GetProperty("Dependencies")!;
-
         AssetsHelper.Clear();
-
-        if (existingMapBin != null && File.Exists(existingMapBin))
+        var previousDirectory = Directory.GetCurrentDirectory();
+        try
         {
-            if (loadMethod != null)
+            if (existingMapBin != null)
             {
-                loadMethod.Invoke(null, [existingMapBin]);
-            }
-            else
-            {
-                var prevDir = Directory.GetCurrentDirectory();
-                try
-                {
-                    Directory.SetCurrentDirectory(Directory.GetParent(Path.GetDirectoryName(existingMapBin)!)!.FullName);
-                    AssetsHelper.LoadCABMapInternal(Path.GetFileNameWithoutExtension(existingMapBin));
-                }
-                finally
-                {
-                    Directory.SetCurrentDirectory(prevDir);
-                }
+                // 持有 FileShare.Read 到上游读取结束，防止两次读取之间被替换。
+                using var stream = OpenMap(existingMapBin);
+                ReadMap(stream, sourceRoot, null);
+                if (!LoadMap(existingMapBin))
+                    throw new InvalidDataException("AssetsHelper.LoadCABMap 返回 false，已停止增量写表。");
             }
 
+            var map = (CabTable)MapField.GetValue(null)!;
             if (removeRelPaths.Count > 0)
             {
-                var oldMap = (System.Collections.IDictionary)mapField.GetValue(null)!;
-                var emptyKeys = new List<object>();
-                foreach (System.Collections.DictionaryEntry kv in oldMap)
+                foreach (var (name, locations) in map)
                 {
-                    var list = (System.Collections.IList)kv.Value!;
-                    for (int i = list.Count - 1; i >= 0; i--)
-                    {
-                        var itemPath = ((string?)pPath.GetValue(list[i]) ?? "").Replace('/', Path.DirectorySeparatorChar);
-                        if (removeRelPaths.Contains(itemPath)) list.RemoveAt(i);
-                    }
-                    if (list.Count == 0) emptyKeys.Add(kv.Key);
+                    locations.RemoveAll(item => removeRelPaths.Contains(item.Path.Replace('/', Path.DirectorySeparatorChar)));
+                    if (locations.Count == 0) map.Remove(name);
                 }
-                foreach (var key in emptyKeys) oldMap.Remove(key);
             }
+
+            BaseFolderField.SetValue(null, sourceRoot);
+            foreach (var cab in newCabs)
+            {
+                if (!map.TryGetValue(cab.CabName, out var list))
+                    map.Add(cab.CabName, list = []);
+                list.Add(new AssetsHelper.Entry { Path = cab.RelPath, Offset = cab.Offset, Dependencies = cab.Dependencies });
+            }
+
+            Directory.SetCurrentDirectory(outputDir);
+            DumpMap(mapName);
         }
-
-        baseField.SetValue(null, sourceRoot);
-        var mapObj = mapField.GetValue(null)!;
-        var tryGet = mapObj.GetType().GetMethod("TryGetValue")!;
-        var addMap = mapObj.GetType().GetMethod("Add")!;
-        var listType = typeof(List<>).MakeGenericType(entryType);
-        var addList = listType.GetMethod("Add")!;
-
-        foreach (var cab in newCabs)
+        finally
         {
-            var entry = Activator.CreateInstance(entryType)!;
-            pPath.SetValue(entry, cab.RelPath);
-            pOffset.SetValue(entry, cab.Offset);
-            pDeps.SetValue(entry, cab.Dependencies);
-            object[] argsArr = [cab.CabName, null!];
-            if (!(bool)tryGet.Invoke(mapObj, argsArr)!)
-            {
-                var list = Activator.CreateInstance(listType)!;
-                addList.Invoke(list, [entry]);
-                addMap.Invoke(mapObj, [cab.CabName, list]);
-            }
-            else
-            {
-                addList.Invoke(argsArr[1], [entry]);
-            }
+            Directory.SetCurrentDirectory(previousDirectory);
+            AssetsHelper.Clear();
         }
-
-        Directory.SetCurrentDirectory(outputDir);
-        dumpMethod.Invoke(null, [mapName]);
-        AssetsHelper.Clear();
     }
 }
