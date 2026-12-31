@@ -170,7 +170,7 @@ internal static partial class ServeEngine
             && bytes[3] == 0x47;
     }
 
-    private static bool IsValidPngFile(string path)
+    internal static bool IsValidPngFile(string path)
     {
         try
         {

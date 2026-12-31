@@ -147,7 +147,7 @@ def _relative_path(name: str) -> Path:
 def _regular(path: Path, *, directory=False):
     info = path.lstat()
     check = stat.S_ISDIR if directory else stat.S_ISREG
-    if _linked(info) or not check(info.st_mode):
+    if _linked(info) or not check(info.st_mode) or (not directory and info.st_nlink != 1):
         raise ReaderProtocolError(UNTRUSTED, "禁止链接、重解析点或特殊文件。")
     return info
 
@@ -169,7 +169,7 @@ def _checked_file(root: Path, rel: Path):
 
 
 def verify_files(root: Path, files: list) -> None:
-    """校验清单中的普通文件。产物目录可含其他批次文件，内核 bin 则另做全集检查。"""
+    """校验清单中的普通文件。产物目录可含其他批次文件，内核包另做全集检查。"""
     if not isinstance(files, list):
         raise ReaderProtocolError(UNTRUSTED, "文件清单不是数组。")
     seen = set()
@@ -195,8 +195,8 @@ def verify_files(root: Path, files: list) -> None:
         raise ReaderProtocolError(UNTRUSTED, "清单文件缺失或不可读。") from exc
 
 
-def _runtime_files(root: Path) -> set[str]:
-    pending = [root / "bin"]
+def _payload_files(root: Path) -> set[str]:
+    pending = [root]
     found = set()
     while pending:
         folder = pending.pop()
@@ -209,6 +209,7 @@ def _runtime_files(root: Path) -> set[str]:
                 pending.append(path)
             else:
                 found.add(path.relative_to(root).as_posix())
+    found.discard("kernel.json")  # 只排除根清单，子目录内的同名文件也是载荷。
     return found
 
 
@@ -304,8 +305,6 @@ class KernelManifest:
             if (type(data.get("manifest_version")) is not int or data["manifest_version"] != 1
                     or data.get("rid") != "win-x64" or not _strings(data.get("licenses"))):
                 raise ReaderProtocolError(UNTRUSTED, "清单版本、平台或许可列表无效。")
-            for name in data["licenses"]:
-                _checked_file(root, _relative_path(name))
             runtime = data.get("runtime")
             if not (_text(runtime) or (isinstance(runtime, dict) and runtime
                                       and all(_text(k) and _text(v) for k, v in runtime.items()))):
@@ -315,9 +314,11 @@ class KernelManifest:
             if entry.parts[0] != "bin" or entry.suffix.lower() not in extensions:
                 raise ReaderProtocolError(UNTRUSTED, "不支持的内核入口。")
             verify_files(root, data.get("files"))
-            declared = {row["path"] for row in data["files"] if row["path"].startswith("bin/")}
-            if data["entry"] not in declared or declared != _runtime_files(root):
-                raise ReaderProtocolError(UNTRUSTED, "入口或运行目录与清单不符。")
+            declared = {row["path"] for row in data["files"]}
+            if data["entry"] not in declared or not declared.issuperset(data["licenses"]):
+                raise ReaderProtocolError(UNTRUSTED, "入口或许可文件未列入摘要清单。")
+            if declared != _payload_files(root):
+                raise ReaderProtocolError(UNTRUSTED, "内核目录与文件清单不符。")
             return cls(hashlib.sha256(raw).hexdigest(), **{
                 f.name: _freeze(data[f.name]) for f in fields(cls) if f.name != "manifest_sha256"
             })

@@ -135,17 +135,23 @@ internal sealed class ProtocolV2(TextWriter output)
         }
     }
 
+    // 各操作的首项为默认格式；export 仅汇总可交付格式。
+    private static readonly Dictionary<string, string[]> SupportedFormats = new()
+    {
+        ["model"] = ["fbx"],
+        ["motion"] = ["grm1", "fbx-animation"],
+        ["image"] = ["png"],
+        ["textures"] = ["png"],
+        ["export"] = ["fbx", "fbx-animation", "png"]
+    };
+
     private static object Capabilities() => new
     {
         protocol_version = 2, protocol_minor = 0, engine = "unity", kernel_id = "gamearkive.unity",
         kernel_version = typeof(Program).Assembly.GetName().Version!.ToString(3),
         upstream_version = "AnimeStudioUltimate-1.8.1",
         runtime = Environment.Version.ToString(),
-        supported_formats = new
-        {
-            model = new[] { "fbx" }, motion = new[] { "grm1" }, image = new[] { "png" },
-            export = new[] { "fbx", "fbx-animation", "png" }
-        },
+        supported_formats = SupportedFormats,
         features = new[] { "index.delta", "textures.lazy", "motion.layers", "motion.morph" },
         reader_abi = new { locator = 1, index = 2, sidecar = "unity-cab-3", model = 4, motion = 1, texture = 1 },
         profiles = GameResolver.Profiles.Select(p => GameResolver.Resolve(p.ToString()).Type.ToString()).ToArray(),
@@ -244,8 +250,45 @@ internal sealed class ProtocolV2(TextWriter output)
         return dir;
     }
 
+    private static string ExportFormat(string op, JsonObject req)
+    {
+        var allowed = SupportedFormats[op["export_".Length..]];
+        var format = req.ContainsKey("format") ? Required(req, "format") : allowed[0];
+        if (!allowed.Contains(format)) throw new ArgumentException("format");
+
+        // 旧导出器仍按这两个标志选择写入器，不能让它们覆盖 v2 的操作和格式。
+        void SetFlag(string key, bool expected)
+        {
+            if (req.TryGetPropertyValue(key, out var value) &&
+                (value is not JsonValue flag || !flag.TryGetValue<bool>(out var actual) || actual != expected))
+                throw new ArgumentException(key);
+            req[key] = expected;
+        }
+        SetFlag("anim_only", op == "export_motion");
+        SetFlag("motion_only", format == "grm1");
+        if (op == "export_motion") _ = Required(req, "clip_source");
+        return format;
+    }
+
+    private static void CheckMainFormat(Stream stream, string format)
+    {
+        // 预览用 .part 等临时文件，校验写入器的文件头而不是扩展名。
+        Span<byte> header = stackalloc byte[20];
+        stream.ReadExactly(header);
+        bool matches = format switch
+        {
+            "fbx" or "fbx-animation" => header.StartsWith("Kaydara FBX Binary  "u8),
+            "grm1" => header.StartsWith("GRM1"u8),
+            "png" => header.StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }),
+            _ => false
+        };
+        if (!matches) throw new InvalidDataException("导出文件与声明格式不符。");
+        stream.Position = 0;
+    }
+
     private object Export(ServeEngine.Session reader, string op, JsonObject req)
     {
+        var format = ExportFormat(op, req);
         var dir = OutputDirectory(req, reader.Root);
         var source = Required(req, op == "export_image" ? "source" : "model_source");
         if (!File.Exists(CabMapLookup.ResolvePath(reader.Root, source))) throw new FileNotFoundException();
@@ -268,20 +311,6 @@ internal sealed class ProtocolV2(TextWriter output)
             main = Path.GetFileName(destination);
             files.Add(main);
         }
-        var format = op switch
-        {
-            "export_image" or "export_textures" => "png",
-            "export_motion" => (string?)req["format"] ?? "grm1",
-            _ => "fbx"
-        };
-        if (op == "export_motion")
-        {
-            if (format is not ("grm1" or "fbx-animation")) throw new ArgumentException();
-            _ = Required(req, "clip_source");
-            req["anim_only"] = true;
-            req["motion_only"] = format == "grm1";
-        }
-        else if (req["format"] != null && (string?)req["format"] != format) throw new ArgumentException();
         var data = reader.Export(op, JsonSerializer.SerializeToElement(req),
             (stage, pct) => Send(new { stage, pct }, true), files);
         var result = JsonSerializer.SerializeToNode(data)!.AsObject();
@@ -295,8 +324,12 @@ internal sealed class ProtocolV2(TextWriter output)
             return result;
         }
         if (op == "export_textures")
+        {
+            // 写入失败时共享目录中可能还留有同名坏文件。
             foreach (var file in result["files"]!.AsArray())
-                if (File.Exists(Path.Combine(dir, (string)file!))) files.Add((string)file!);
+                if (ServeEngine.IsValidPngFile(Path.Combine(dir, (string)file!))) files.Add((string)file!);
+            result["files"] = JsonSerializer.SerializeToNode(files);
+        }
         result["diagnostics"] ??= new JsonObject();
         result["status"] ??= "ok";
         result["artifact"] = JsonSerializer.SerializeToNode(new
@@ -306,6 +339,7 @@ internal sealed class ProtocolV2(TextWriter output)
                 var full = Path.Combine(dir, path);
                 RejectLinks(full);
                 using var stream = File.OpenRead(full);
+                if (path == main) CheckMainFormat(stream, format);
                 return new { path, size = stream.Length, sha256 = Convert.ToHexStringLower(SHA256.HashData(stream)) };
             })
         });

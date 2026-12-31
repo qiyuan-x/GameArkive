@@ -116,14 +116,18 @@ def _drain(stream):
             pass
 
 
+def _export_formats(op: str, formats):
+    # export 是可交付格式的汇总，不是任一操作的授权列表。
+    if op not in ("export_model", "export_motion", "export_image", "export_textures"):
+        return ()
+    return formats.get(op.removeprefix("export_"), ())
+
+
 def _artifact(result: dict, request: dict, formats) -> None:
     artifact = result.get("artifact")
     if not isinstance(artifact, dict) or not isinstance(artifact.get("format"), str) or not artifact["format"]:
         raise ReaderProtocolError(INVALID_RESPONSE, "读取器未声明产物格式。")
-    kind = request["op"].removeprefix("export_")
-    allowed = formats.get(kind, formats.get("export", ()))
-    if "format" in request:
-        allowed = (*allowed, *formats.get("export", ()))
+    allowed = _export_formats(request["op"], formats)
     if artifact["format"] not in allowed or request.get("format", artifact["format"]) != artifact["format"]:
         raise ReaderProtocolError(INVALID_RESPONSE, "读取器产物格式与请求不符。")
     files = artifact.get("files")
@@ -340,8 +344,12 @@ class EngineReader:
         if op == "reload" and (type(request.get("next_generation")) is not int
                                or request["next_generation"] <= self._generation):
             raise _CommandError(STALE_GENERATION, "新代次必须递增。")
-        if op.startswith("export_") and not request.get("out"):
-            raise _CommandError(INVALID_REQUEST, "导出需要工作目录。")
+        if op.startswith("export_"):
+            if not request.get("out"):
+                raise _CommandError(INVALID_REQUEST, "导出需要工作目录。")
+            allowed = _export_formats(op, self._formats)
+            if not allowed or ("format" in request and request["format"] not in allowed):
+                raise _CommandError(INVALID_REQUEST, "读取器未声明该操作或格式。")
         result = self._exchange(request, on_progress, timeout=2 if op == "quit" else None, final=op == "quit")
         if op.startswith("export_"):
             _artifact(result, request, self._formats)
