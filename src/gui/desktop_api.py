@@ -7,7 +7,7 @@ import subprocess
 from functools import wraps
 from pathlib import Path
 
-from core.artifact_store import select_format, supported_formats
+from core.artifact_store import publication_lock, select_format, supported_formats
 from core.library_service import LibraryService
 from .preview_http import PreviewSite
 
@@ -185,56 +185,49 @@ class Api:
         token, url = self._site.register(file, members=[tex["name"] for tex in textures])
         return url, [{**tex, "url": self._site.texture_url(token, tex["name"])} for tex in textures]
 
+    def _model_snapshot(self, file, fmt):
+        # 解码、入队和等待须在锁外完成。补图与前台共享目录，此处仅读取并签发同一批次。
+        bridge = self._library.bridge
+        with publication_lock:
+            textures = self._library.preview_textures(file) if fmt == "fbx" else []
+            url, items = self._register_model(file, textures)
+            if fmt == "glb" or not file.is_relative_to(bridge.libraries_root):
+                complete, pending, error = True, False, ""
+            else:
+                manifest = bridge.texture_manifest(file) or {}
+                complete, pending = bridge.full_textures_state(
+                    file.parent, manifest.get("revision", ""), manifest.get("material_version", 0))
+                error = bridge.texture_error(file.parent)
+            return dict(url=url, textures=items, complete=complete, pending=pending, error=error,
+                        **bridge.extraction_info(file))
+
     @_kernel_task
     def preview(self, entity_id, model_id=None, action_id=None, all_textures=False, force_refresh=False, background=False):
         with self._library._asset_lock:
             context = self._library.thumb_context(entity_id, model_id)
             formats = self._library.supported_formats(entity_id)
             fmt = select_format(formats, "model")
-            file, action_name, textures = self._library.preview(
+            file, action_name, _ = self._library.preview(
                 entity_id, model_id, action_id, all_textures=bool(all_textures),
-                force_refresh=bool(force_refresh), background=bool(background),
+                force_refresh=bool(force_refresh), background=bool(background), list_textures=False,
             )
-            url, tex_items = self._register_model(file, textures)
-            embedded = {}
-            if fmt == "glb":
-                if action_id:
-                    action = self._library._get(entity_id).actions[action_id]
-                    if "clip_index" in action:
-                        embedded["clip_index"] = action["clip_index"]
-                complete, pending, error = True, False, ""
-            else:
-                manifest = self._library.bridge.texture_manifest(file) or {}
-                complete, pending = self._library.bridge.full_textures_state(
-                    file.parent, manifest.get("revision", ""), manifest.get("material_version", 0))
-                error = self._library.bridge.texture_error(file.parent)
-        return {
-            "url": url, "format": fmt, "supported_formats": formats, **embedded,
-            "thumb_context": context,
-            **self._library.bridge.extraction_info(file),
-            "action": action_name,
-            "textures": tex_items,
-            "has_textures": len(tex_items) > 0,
-            "textures_complete": complete,
-            "textures_pending": pending,
-            "texture_error": error,
-        }
+            result = self._model_snapshot(file, fmt)
+            if fmt == "glb" and action_id:
+                action = self._library._get(entity_id).actions[action_id]
+                if "clip_index" in action:
+                    result["clip_index"] = action["clip_index"]
+        result.update(format=fmt, supported_formats=formats, thumb_context=context, action=action_name,
+                      has_textures=bool(result["textures"]), textures_complete=result.pop("complete"),
+                      textures_pending=result.pop("pending"), texture_error=result.pop("error"))
+        return result
 
     @_kernel_task
     def model_textures(self, entity_id, model_id=None):
         with self._library._asset_lock:
-            fbx_file, textures, complete, pending = self._library.model_textures(entity_id, model_id)
+            fbx_file, _, complete, pending = self._library.model_textures(entity_id, model_id, list_textures=False)
             if fbx_file is None:
                 return {"textures": [], "complete": complete, "pending": pending, "status": {}, "diagnostics": {}}
-            url, tex_items = self._register_model(fbx_file, textures)
-        return {
-            "url": url,
-            "textures": tex_items,
-            "complete": complete,
-            "pending": pending,
-            **self._library.bridge.extraction_info(fbx_file),
-            "error": self._library.bridge.texture_error(fbx_file.parent),
-        }
+            return self._model_snapshot(fbx_file, "fbx")
 
     @_kernel_task
     def preview_animation(self, entity_id, model_id, action_id, background=False, include_expressions=False):

@@ -6,7 +6,7 @@ import stat
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 
 from .catalog import digest, file_record as _file_record
 from .contracts import read_json, write_json
@@ -17,8 +17,8 @@ from .unity_selftest import FORMATS
 
 PREVIEW_CACHE_SCHEMA = "v5"
 MANIFEST = ".artifacts.json"
-# 前台生成与后台补图共用目录，只串行化很短的清单读改写。
-_publish = Lock()
+# 成员清单、补图终态与授权必须看到同一批次。读取快照时会嵌套查询清单。
+publication_lock = RLock()
 
 
 def supported_formats(catalog):
@@ -91,7 +91,7 @@ def file_record(path: Path) -> dict:
 
 
 def manifest(folder: Path) -> dict:
-    with _publish:
+    with publication_lock:
         return _manifest(folder)
 
 
@@ -153,10 +153,12 @@ def publish(folder, identity, *batches, discard=()):
     if digest(identity) != folder.name:
         raise ValueError("缓存归属不一致。")
     sources, incoming = {}, {}
-    with tempfile.TemporaryDirectory(dir=folder) as tmp, _publish:
+    with tempfile.TemporaryDirectory(dir=folder) as tmp, publication_lock:
         backup = Path(tmp)
         groups = _manifest(folder).get("artifacts", {})
         known = {row["path"]: row for group in groups.values() for row in group["files"]}
+        old_textures = {item for group in groups.values() for item in group["textures"]}
+        new_textures = {item for _, _, group in batches for item in group["textures"]}
         for name in discard:
             groups.pop(name, None)
         for output, name, new in batches:
@@ -183,6 +185,7 @@ def publish(folder, identity, *batches, discard=()):
                 or any(Path(name).name != name for name in names)):
             raise ValueError("产物清单包含重复或非法成员。")
         stamps = checked_stamps(folder, [{"path": name} for name in names])
+        unchanged = set()
         for name, info in zip(names, stamps):
             if info is None:
                 continue
@@ -190,12 +193,19 @@ def publish(folder, identity, *batches, discard=()):
                 raise ValueError("缓存目录存在未声明的同名文件，已保留原文件。")
             if name in retired:
                 verify_files(folder, [known[name]])
+            # 补图、不同动作和导出可能重复写同一张图。只复用已登记且磁盘内容仍匹配的贴图，
+            # 避免无意义的替换使已签发的文件身份失效。主文件和终态仍按原规则提交。
+            elif (name in old_textures and name in new_textures and known[name] == incoming[name]
+                  and file_record(folder / name) == incoming[name]):
+                unchanged.add(name)
 
         record = dict(identity, artifacts=groups)
         pending = backup / "manifest.pending"
         write_json(pending, dict(record, checksum=digest(record)))
         with ExitStack() as rollback:
             for i, (name, info) in enumerate(zip(names, stamps)):
+                if name in unchanged:
+                    continue
                 target = folder / name
                 if info is not None:
                     saved = backup / str(i)

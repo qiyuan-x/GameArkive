@@ -327,7 +327,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
         require_manifest: bool = False,
         motion_only: bool = False,
         include_expressions: bool = False,
-        *, model_format: str | None = None,
+        *, model_format: str | None = None, list_textures: bool = True,
     ) -> tuple[Path, str | None, list[dict]]:
         anim_only = anim_only or (motion_only and action_id is not None)
         with self.kernel_lease(), self._asset_lock:
@@ -359,10 +359,9 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
                     motion_only=motion_only,
                     include_expressions=include_expressions,
                 )
-            if not anim_only and not background:
+            # 导出与预览使用不同的主文件。导出不能改变工作室后续补图的绑定。
+            if not anim_only and not background and not require_manifest:
                 self._last_preview = file_path
-            textures = [] if anim_only or fmt == "glb" else self.bridge.list_preview_textures(
-                file_path, self._adapter.classify_texture)
             if (not entity.sample and not anim_only and fmt == "fbx" and "png" in formats.get("textures", ())
                     and not all_textures and not background and not require_manifest):
                 # 前台秒开 BaseColor 后，立即入队低占用后台断点补全剩余贴图（法线/遮罩/光照/MatCap）
@@ -372,9 +371,15 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
                     aux_refs=model.get("aux_refs") or entity.aux_refs,
                     **self._adapter.preview_options(model),
                 )
+            # 桌面调用在签发地址时再读清单，不能把入队前的贴图列表与入队后的终态拼接。
+            textures = self.preview_textures(file_path) if list_textures and not anim_only and fmt == "fbx" else []
             return file_path, (action["label"] if action else None), textures
 
-    def model_textures(self, entity_id: str, model_id: str | None = None) -> tuple[Path | None, list[dict], bool, bool]:
+    def preview_textures(self, file_path):
+        return self.bridge.list_preview_textures(file_path, self._adapter.classify_texture)
+
+    def model_textures(self, entity_id: str, model_id: str | None = None, *,
+                       list_textures: bool = True) -> tuple[Path | None, list[dict], bool, bool]:
         """查询当前模型缓存目录中的已落盘贴图列表，以及后台补全完成状态 (complete, pending)。"""
         with self.kernel_lease(), self._asset_lock:
             entity, model, _ = self._selection(entity_id, model_id, None)
@@ -383,7 +388,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
                 return None, [], True, False
             if entity.sample:
                 fbx_file = model["path"]
-                return fbx_file, self.bridge.list_preview_textures(fbx_file, self._adapter.classify_texture), True, False
+                return fbx_file, self.preview_textures(fbx_file) if list_textures else [], True, False
             folder, _, _ = self.bridge.texture_context(entity.native, model, model.get("aux_refs") or entity.aux_refs)
             complete, pending = self.bridge.full_textures_state(
                 folder, entity.native.get("revision", ""), self._adapter.preview_material_version(model))
@@ -400,7 +405,7 @@ class LibraryService(ConfigStore, IndexStore, CacheInventory):
                 fbx_file = self.bridge.cached_model(folder)
             if fbx_file is None:
                 return None, [], complete, pending
-            return fbx_file, self.bridge.list_preview_textures(fbx_file, self._adapter.classify_texture), complete, pending
+            return fbx_file, self.preview_textures(fbx_file) if list_textures else [], complete, pending
 
     def preview_companion_idle(
         self,

@@ -170,13 +170,19 @@ class PreviewSite:
                         or name != Path(name).name or ":" in name or Path(name).suffix.lower() not in IMAGE_EXT):
                     raise ValueError("非法贴图成员。")
                 versions[name] = _stamp(path.parent / name)
-            old = tokens.get(path)
-            if old:
-                if files[old][1] == versions:
-                    return old
-                del files[old]
+            grants = tokens.setdefault(path, [])
+            if grants:
+                previous = files[grants[-1]][1]
+                if previous == versions:
+                    return grants[-1]
+                # 补图只增加成员时，仍在加载的视口/封面保留原权限，不向旧令牌追加新图。
+                # 任何成员被移除、替换或主文件强刷，均撤销该路径的全部旧授权。
+                if not previous.items() < versions.items():
+                    for old in grants:
+                        del files[old]
+                    grants.clear()
             token = secrets.token_urlsafe(18)
-            tokens[path] = token
+            grants.append(token)
             files[token] = (path, versions)
             return token
 
@@ -193,7 +199,8 @@ class PreviewSite:
             for tokens, files in ((self.tokens, self.assets), (self.image_tokens, self.images)):
                 for path in list(tokens):
                     if path.is_relative_to(folder):
-                        files.pop(tokens.pop(path), None)
+                        for token in tokens.pop(path):
+                            files.pop(token, None)
             return not any(path.is_relative_to(folder) for path in self._serving)
 
     def texture_url(self, token: str, filename: str) -> str:

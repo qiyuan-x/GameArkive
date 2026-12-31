@@ -125,7 +125,11 @@ export function createStudioPanels(studio) {
   }
 
   function pickIdleActionForModel(model) {
-    if (state.embeddedActions) return state.embeddedActions[0];
+    if (state.embeddedActions) return state.embeddedActions.find(action => action.is_default) || null;
+    return catalogIdleAction(model);
+  }
+
+  function catalogIdleAction(model) {
     if (!model || (model.static_only ?? model.is_weapon) || !state.entity) return null;
     const targetId = phaseIdleId || (model.idle_action_id ?? state.entity.idle_action_id);
     return state.entity.actions?.find(a => a.id === targetId) || null;
@@ -518,7 +522,7 @@ export function createStudioPanels(studio) {
   }
 
   return {
-    actionsForCurrentModel, primaryModelsOf, modelById, primaryModelFor, pickIdleActionForModel,
+    actionsForCurrentModel, primaryModelsOf, modelById, primaryModelFor, pickIdleActionForModel, catalogIdleAction,
     resetLayerDetails, refreshLayerSelection, syncActionScopeButtons, syncTextureTabs, syncTransformBar, drawModels,
     defaultActionGroupForModel, drawActions, drawMeshes, drawTextures, drawTransport,
   };

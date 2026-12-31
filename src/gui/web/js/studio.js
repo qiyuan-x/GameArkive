@@ -40,7 +40,7 @@ const studio = {
 };
 const panels = createStudioPanels(studio);
 const {
-  actionsForCurrentModel, primaryModelsOf, modelById, pickIdleActionForModel,
+  actionsForCurrentModel, primaryModelsOf, modelById, pickIdleActionForModel, catalogIdleAction,
   resetLayerDetails, syncActionScopeButtons, syncTextureTabs, syncTransformBar, drawModels,
   defaultActionGroupForModel, drawActions, drawMeshes, drawTextures, drawTransport,
 } = panels;
@@ -427,6 +427,16 @@ export async function refreshStudioKernel(previous) {
   if (!viewer?.model || viewer.preparing || !state.entity || !state.model) return leaveStudio();
   viewer.invalidateRequests();
   state.entity.supported_formats = {};
+  const native = viewer.asset?.format === 'glb';
+  if (native) {
+    // 内嵌轨索引只对刚加载的产物有效，同 ABI 也不保证下一代的轨道顺序。
+    viewer.setPlaying(false);
+    state.embeddedActions = [];
+    state.action = null;
+    state.shownActionId = null;
+    updateStudioMetaLine();
+    drawActions();
+  }
   drawTransport();
   thumbRefresher.pause();
   if (state.showcaseMode) leaveShowcase();
@@ -450,7 +460,10 @@ export async function refreshStudioKernel(previous) {
   }
   // 可读旧库仍需更新扫描。由后端逐项复核来源和定位表，再恢复本代绑定。
   try {
-    const result = await api('preview', state.entity.id, state.model.id, state.embeddedActions ? null : state.shownActionId);
+    if (native) {
+      return showPreview(catalogIdleAction(state.model), false, { rebindGlb: true });
+    }
+    const result = await api('preview', state.entity.id, state.model.id, state.shownActionId);
     if (version !== state.revision) return;
     if (result.format !== viewer.asset.format) throw new Error('预览格式已切换，请重新选择模型。');
     state.entity.supported_formats = result.supported_formats;
@@ -608,8 +621,9 @@ async function syncLayerAnimations(version, action, companionsOnly = false) {
   }
 }
 
-async function showPreview(action, allTextures = false, { autoCaptureThumb = false, forceReloadModel = false, keepShowcase = false } = {}) {
+async function showPreview(action, allTextures = false, { autoCaptureThumb = false, forceReloadModel = false, keepShowcase = false, rebindGlb = false } = {}) {
   if (!state.entity || !state.model) return false;
+  if (action?.clip_index != null && !state.embeddedActions?.includes(action)) return false;
   if (!keepShowcase && state.showcaseMode) {
     const saved = leaveShowcase();
     if (saved?.mode !== 'motion') forceReloadModel = true;
@@ -683,9 +697,11 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
   stopTexFillPoll();
   state.textures = [];
   drawTextures();
-  retainedPreview = null;
-  state.embeddedActions = null;
-  viewer?.clear();
+  state.embeddedActions = rebindGlb ? [] : null;
+  if (!rebindGlb) {
+    retainedPreview = null;
+    viewer?.clear();
+  }
   drawMeshes();
   state.shownActionId = null;
   state.loadedEntityId = null;
@@ -715,11 +731,13 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
     } catch { /* ignore */ }
   }, 180);
 
+  let result;
   try {
-    const result = await api('preview', state.entity.id, state.model.id,
+    result = await api('preview', state.entity.id, state.model.id,
       action?.clip_index == null ? action?.id || null : null, allTextures, false, false);
     stopPoll();
     if (version !== state.revision) return false;
+    if (rebindGlb && result.format !== 'glb') throw new Error('预览格式已切换，请重新选择模型。');
     state.textures = result.textures || [];
     degradedModel = degradedPreview(result);
     reportExtraction(result);
@@ -758,15 +776,17 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
     if (!result.textures_complete && result.textures_pending) scheduleTexFillPoll(state.entity.id, state.model.id);
 
     thumbContext = result.thumb_context;
+    retainedPreview = null;
     state.entity.supported_formats = result.supported_formats;
     state.loadedEntityId = state.entity.id;
     state.loadedModelId = state.model.id;
     if (result.format === 'glb') {
-      // 内嵌轨只在当前模型内寻址；本地选择项不作为业务 ID 发送给内核。
+      // 复用 MotionLoader 刚解析的默认轨；后续点选不会改变默认项。
+      const defaultClip = viewer.action?.getClip();
       state.embeddedActions = viewer.asset.clips.flatMap((clip, index) => clip.duration > 0 && clip.tracks.length
         ? [{ id: 'embedded:' + index, clip_index: index, name: clip.name || '动作 ' + (index + 1),
-          group: '内嵌', duration: clip.duration }] : []);
-      action = state.embeddedActions.find(a => a.clip_index === (result.clip_index ?? state.embeddedActions[0]?.clip_index)) || null;
+          group: '内嵌', duration: clip.duration, is_default: clip === defaultClip }] : []);
+      action = pickIdleActionForModel(state.model);
       state.action = action;
       state.actionGroup = '全部';
       updateStudioMetaLine();
@@ -805,11 +825,16 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
     stopPoll();
     if (version !== state.revision) return false;
     if (keepShowcase) return false;
-    if (forceReloadModel && action) {
+    if (forceReloadModel && action && result?.format !== 'glb') {
       return showPreview(null, allTextures, { autoCaptureThumb, forceReloadModel: true });
     }
     state.changing = false;
     state.action = null;
+    if (rebindGlb || result?.format === 'glb') {
+      state.embeddedActions = [];
+      updateStudioMetaLine();
+      drawActions();
+    }
     $('lod-notice').hidden = true;
     setStageStatus('error', errorText(err), true);
     syncShowcaseControls();
