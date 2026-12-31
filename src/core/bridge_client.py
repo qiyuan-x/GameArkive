@@ -181,6 +181,7 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue, ReaderBinding):
         handle, generation = self._published
         return {"version": handle.kernel_version if handle else "", "builtin": not handle or handle.source == "bundled",
                 "generation": generation, "message": self.registry.message,
+                "repair_required": self.registry.repair_required,
                 "ready": bool(handle and self._cap_key == (handle.root, handle.manifest_sha256)) and not self._closed}
 
     @kernel_task

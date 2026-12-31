@@ -265,6 +265,7 @@ class IndexStore(SearchService, ThumbStore):
             raise ValueError("资源清单版本不受支持。")
         native = self._current_reader(self._extract_native_meta(raw, lib_id))
         if "catalog_schema" not in raw:
+            native["legacy_files"] = self.bridge.legacy_stamps(native)
             raw = legacy_view(raw)
         elif (raw["engine"] != adapter.engine or raw["adapter_id"] != adapter.id
               or raw["catalog_id"] != native["id"]):

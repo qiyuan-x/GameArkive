@@ -17,6 +17,7 @@ import { closeLightbox, handleLightboxKey } from './lightbox.js';
 export { openMediaLightbox } from './lightbox.js';
 
 let viewer = null;
+let retainedPreview = null;
 const renderModes = new Map();
 let texFillTimer = null;
 let texFillPending = false;
@@ -378,6 +379,7 @@ function findCardItem(entityId) {
 }
 
 function disposeViewer() {
+  retainedPreview = null;
   if (!viewer) return;
   try {
     viewer.dispose();
@@ -422,27 +424,35 @@ export async function refreshStudioKernel(previous) {
   const version = ++state.revision;
   stopTexFillPoll();
   thumbContext = null;
-  if (!viewer?.model || !state.loadedModelId) return leaveStudio();
+  if (!viewer?.model || !state.entity || !state.model) return leaveStudio();
   thumbRefresher.pause();
   if (state.showcaseMode) leaveShowcase();
+  // 显示中的画面和可供新动作复用的骨架是两件事。重新核验失败时保留前者。
+  if (state.loadedModelId) {
+    retainedPreview = { entityId: state.loadedEntityId, modelId: state.loadedModelId, abi: previous?.reader_abi };
+  }
+  state.loadedEntityId = null;
+  state.loadedModelId = null;
   state.changing = false;
   state.textures = [];
+  viewer.updateMaterialMaps?.([]);
   drawTextures();
+  syncShowcaseControls();
   const current = state.config.kernel;
-  const sameModel = ['model', 'material', 'texture', 'motion'].every(
-    key => previous?.reader_abi?.[key] === current.reader_abi?.[key]);
-  if (!current.ready || !current.compatible || !sameModel || state.loadedModelId !== state.model.id) {
-    // 保留最后一帧；下一次预览必须连同骨架重新加载。
-    state.loadedModelId = null;
-    state.loadedEntityId = null;
-    syncShowcaseControls();
+  const sameModel = retainedPreview?.entityId === state.entity.id && retainedPreview.modelId === state.model.id
+    && ['model', 'material', 'texture', 'motion'].every(key => retainedPreview.abi?.[key] === current.reader_abi?.[key]);
+  if (!current.ready || !current.compatible || !sameModel) {
     setStageStatus('static', current.compatible ? '内核已切换，请重新选择预览。' : '当前库需要更新扫描。');
     return;
   }
-  // 同 ABI 不重建场景或修改图层。仅重签当下模型的预览、补图和封面上下文。
+  // 可读旧库仍需更新扫描。由后端逐项复核来源和定位表，再恢复本代绑定。
   try {
     const result = await api('preview', state.entity.id, state.model.id, state.shownActionId);
     if (version !== state.revision) return;
+    state.loadedEntityId = state.entity.id;
+    state.loadedModelId = state.model.id;
+    retainedPreview = null;
+    syncShowcaseControls();
     thumbContext = result.thumb_context;
     state.textures = result.textures || [];
     degradedModel = degradedPreview(result);
@@ -451,7 +461,9 @@ export async function refreshStudioKernel(previous) {
     if (result.textures_pending) scheduleTexFillPoll(state.entity.id, state.model.id);
     await viewer.updateMaterialMaps?.(state.textures);
   } catch (err) {
-    if (version === state.revision) notice(errorText(err), { error: true });
+    if (version !== state.revision) return;
+    if (!state.loadedModelId) setStageStatus('error', errorText(err), true);
+    else notice(errorText(err), { error: true });
   }
 }
 
@@ -662,6 +674,7 @@ async function showPreview(action, allTextures = false, { autoCaptureThumb = fal
   stopTexFillPoll();
   state.textures = [];
   drawTextures();
+  retainedPreview = null;
   viewer?.clear();
   drawMeshes();
   state.shownActionId = null;

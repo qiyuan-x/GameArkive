@@ -111,14 +111,15 @@ class ConfigStore:
             if self._switch_status:
                 return {**self._switch_status, "reader_abi": dict(self._switch_status["reader_abi"])}
             catalog = self._catalog
-            compatible = not catalog or (
+            current = not catalog or (
                 catalog.get("catalog_schema") == CATALOG_SCHEMA and catalog.get("scan_schema") == SCAN_SCHEMA
                 and not catalog.get("needs_rescan") and self.bridge.sidecars_ready(catalog))
             return {
                 **self.bridge.kernel_status(),
                 "reader_abi": dict((self.bridge.view_reader or {}).get("reader_abi", {})),
-                "compatible": compatible,
-                "needs_rescan": not compatible or bool(catalog and catalog.get("incomplete")),
+                # 旧库可按原定位只读预览，但不能直接参与增量扫描。
+                "compatible": current or self.bridge.legacy_ready(catalog),
+                "needs_rescan": not current or bool(catalog and catalog.get("incomplete")),
             }
 
     def configuration(self) -> dict:

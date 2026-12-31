@@ -4,13 +4,38 @@ from __future__ import annotations
 
 from .catalog import compatible, source_stamps
 from .contracts import read_json, scoped, stamp
-from .reader_protocol import HASH_MISMATCH, ReaderProtocolError, checked_stamps, verify_files
+from .reader_protocol import HASH_MISMATCH, SOURCE_INCOMPLETE, ReaderProtocolError, checked_stamps, verify_files
+from .unity_selftest import ABI, PROFILES
 from games import unity_binding
 
 
 class ReaderBinding:
     _binding = None
     _sidecar_check = None
+    _bad_legacy_files = None
+
+    def legacy_stamps(self, native):
+        """旧库没有摘要清单。只在内存记录本次打开的清单和索引身份。"""
+        try:
+            folder = self.library_catalog_dir(native["library_id"])
+            mapping = unity_binding.map_path(folder, native)
+            files = [{"path": "catalog.json"}, {"path": mapping.relative_to(folder).as_posix()}]
+            stamps = checked_stamps(folder, files)
+            if None not in stamps:
+                with mapping.open("rb") as stream:
+                    if stream.read(9) == b"\xffCABMAP\x03\x00":
+                        return stamps
+        except (OSError, ValueError, ReaderProtocolError):
+            pass
+        return None
+
+    def legacy_ready(self, native):
+        reader = self.view_reader
+        files = native.get("legacy_files")
+        return bool(files and files != self._bad_legacy_files and "catalog_schema" not in native
+                    and native.get("engine", "unity") == "unity" and native.get("reader_abi") == ABI
+                    and reader and reader["engine"] == "unity" and reader["reader_abi"] == ABI
+                    and native.get("profile", "Normal") in PROFILES and files == self.legacy_stamps(native))
 
     def sidecars_ready(self, native, *, update=False):
         """状态查询按文件身份和戳缓存摘要检查；显式更新始终复核，坏表不能参与增量。"""
@@ -91,6 +116,8 @@ class ReaderBinding:
                 and catalog["reader_abi"] != self.view_reader["reader_abi"]):
             # 未经业务层重新绑定的旧快照不能给新内核的输出打上旧缓存键。
             raise RuntimeError("STALE_GENERATION: 读取 ABI 已变化，请刷新或更新游戏库。")
+        if "legacy_files" in catalog and not self.legacy_ready(catalog):
+            raise RuntimeError("STALE_GENERATION: 旧索引已变化或读取 ABI 不兼容，请更新游戏库。")
         root = self.validate_game_root(catalog["root"])
         library = self.library_catalog_dir(catalog["library_id"])
         profile = catalog.get("profile") or "Normal"
@@ -120,6 +147,15 @@ class ReaderBinding:
             # 旧 Python 调用方尚可能直接给出未持久化的 Unity 记录。
             payload = unity_binding.legacy_payload(root, catalog, model, clip, aux_refs, operation,
                                                    folder, include_expressions)
-        return root, unity_binding.map_path(library, catalog), profile, payload
+        mapping = unity_binding.map_path(library, catalog)
+        if "legacy_files" in catalog:
+            # 仅在实际访问资产且源戳通过后，由既有 Reader 完整解析旧表，缓存命中也不能绕过。
+            try:
+                self.daemon.require_map(root, mapping, profile, catalog["legacy_files"])
+            except ReaderProtocolError as exc:
+                if exc.code == SOURCE_INCOMPLETE:
+                    self._bad_legacy_files = catalog["legacy_files"]
+                raise
+        return root, mapping, profile, payload
 
     save_shapes = staticmethod(unity_binding.save_shapes)

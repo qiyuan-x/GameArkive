@@ -18,7 +18,7 @@ CARD_SCHEMA = 1
 CATALOG_FIELDS = (
     "id", "library_id", "engine", "adapter", "profile", "version", "root",
     "catalog_schema", "scan_schema", "revision", "parent_revision", "previous_revisions", "retained_revisions",
-    "built_by", "reader_abi", "supported_formats", "sidecars", "needs_rescan",
+    "built_by", "reader_abi", "supported_formats", "sidecars", "needs_rescan", "legacy_files",
 )
 
 

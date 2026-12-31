@@ -23,7 +23,7 @@ function setBusy(value) {
     if (node.id !== 'cancel-scan') node.disabled = value;
   }
   const kernel = state.config?.kernel;
-  $('restore-kernel').disabled = value || Boolean(kernel?.builtin && kernel.ready);
+  $('restore-kernel').disabled = value || Boolean(kernel?.builtin && kernel.ready && !kernel.repair_required);
 }
 
 function kernelMessage(text, isError = false) {
@@ -263,7 +263,7 @@ export function populateModal(cfg) {
   const kernel = cfg.kernel;
   const version = kernel?.version ? 'Unity ' + kernel.version : '未安装';
   const source = kernel?.ready ? (kernel.builtin ? '内置' : '已导入') : '暂不可用';
-  $('kernel-version').textContent = [version, source, kernel?.compatible === false ? '当前库需更新扫描' : '']
+  $('kernel-version').textContent = [version, source, kernel?.needs_rescan ? '当前库需更新扫描' : '']
     .filter(Boolean).join(' · ');
   const epoch = ++usageEpoch;
   $('stat-cache').textContent = '统计中…';
@@ -284,7 +284,10 @@ export function populateModal(cfg) {
 export function openLibraryModal() {
   $('library-modal').hidden = false;
   populateModal(state.config);
-  kernelMessage(state.config?.kernel?.message);
+  const message = state.config?.kernel?.message;
+  kernelMessage(message);
+  // 同一条启动提示已在设置中显示，恢复后不要再悬浮旧告警。
+  if (message && $('toast').textContent === message) $('toast').hidden = true;
   setStatus(state.config?.settings_error || '', Boolean(state.config?.settings_error));
   $('source-path').value = '';
 }

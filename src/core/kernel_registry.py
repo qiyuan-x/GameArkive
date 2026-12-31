@@ -90,6 +90,7 @@ class KernelRegistry:
         self.active = None
         self.generation = 0
         self.message = ""
+        self.repair_required = False
         self._lock = None
         self._opened = False
 
@@ -203,12 +204,14 @@ class KernelRegistry:
                     handle, generation = self._read_selection(path)
                     caps = check(handle)
                 except (RuntimeError, ValueError, OSError):
+                    self.repair_required = True
                     self.message = "上次选择未通过验证，已回退到可用内核。"
                     continue
                 self.active = handle
                 # 代次是当前运行期的栅栏。仅延续已验证记录，并为 JS 安全整数留出余量。
                 self.generation = generation if generation < 2**48 else 0
                 if name != "active.json":
+                    self.repair_required = True
                     self.generation += 2  # 跳过未完成的候选代。
                     self.message = "上次选择失效，已恢复上一版内核。"
                 return caps
@@ -251,6 +254,19 @@ class KernelRegistry:
                 check(candidate)
                 yield candidate
 
+    def _save_previous(self, old):
+        """pending 期间必须能回到 old；另记下被替换的可信上版，供可捕获失败恢复。"""
+        name = "active.previous.json"
+        path = self.overrides / name
+        previous = None
+        if os.path.lexists(path):
+            try:
+                previous, _ = self._read_selection(path)
+            except (RuntimeError, ValueError, OSError):
+                pass  # 无效备份不参与恢复，也不阻止修复。
+        self._write(name, old, self.generation)
+        return previous
+
     def switch(self, source, digest, *, drain, stop, check, adopt):
         """先认证并预检，排空后才动旧进程；在最终路径和提交后各做一次真实健康检查。"""
         if self._lock is None or (self.active is None and source is not None):
@@ -265,6 +281,7 @@ class KernelRegistry:
                     old = self._builtin()
                     check(old)
                 created = None
+                previous = None
                 switched = False
                 try:
                     stop()
@@ -277,7 +294,7 @@ class KernelRegistry:
                         target = self._installed(candidate)
                     stage.close()
                     check(target)
-                    self._write("active.previous.json", old, self.generation)
+                    previous = self._save_previous(old)
                     self._write("active.json", target, self.generation + 1, pending=True)
                     switched = True
                     self.generation += 1
@@ -286,17 +303,18 @@ class KernelRegistry:
                     if target.source == "installed":
                         _replace(self._receipt(target.kernel_version), protect(self._authorization(target)))
                     self._write("active.json", target, self.generation)
+                    self.repair_required = False
                     adopt(target, caps)
                     self.message = ""
                 except Exception:
-                    self._recover(old, switched, check, adopt)
+                    self._recover(old, previous, switched, check, adopt)
                     if created:
                         root, identity = created
                         if _root(root).lstat().st_ino == identity:
                             shutil.rmtree(root)
                     raise
 
-    def _recover(self, old, switched, check, adopt):
+    def _recover(self, old, previous, switched, check, adopt):
         # 旧版也可能已在磁盘上损坏。即使失败发生在替换前，改变实际路由仍须推进代次。
         try:
             caps = check(old)
@@ -317,6 +335,15 @@ class KernelRegistry:
             self.generation += 1
             try:
                 self._write("active.json", old, self.generation)
+                self.repair_required = False
             except (OSError, ReaderProtocolError):
+                self.repair_required = True
                 self.message = "已恢复可用内核，选择记录写入失败，重启时将核验备份。"
+        # active 仍为 pending 时，previous 是唯一的可靠落点，不能再覆盖它。
+        if previous and previous != old and not self.repair_required:
+            try:
+                # 冷启回退会跳过候选代，不能让恢复前的旧代次再次生效。
+                self._write("active.previous.json", previous, max(0, self.generation - 1))
+            except (OSError, ReaderProtocolError):
+                self.message = "已恢复可用内核，但未能还原原有备份记录。"
         adopt(old, caps)
