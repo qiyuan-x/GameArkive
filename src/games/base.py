@@ -21,6 +21,37 @@ _AUX_ACTION = re.compile(
     r"_(?:end|start|bs|as|stop|turn(?:left|right)?|hit_[lh]|hitfly|hitshake|temp)(?:$|_)", re.I
 )
 
+_ACTION_TOKEN = re.compile(r"[A-Za-z]+")
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_BATTLE = {"attack", "atk", "hit", "skill", "counter", "death", "die", "dead", "stun", "revive", "hurt"}
+_MOVE = {"walk", "run", "sprint", "dash", "jump", "climb", "turn", "move", "dodge", "evade", "sidestep", "backstep"}
+_STORY = {"story", "talk", "talking", "dialog", "dialogue", "emote", "cutscene", "smile", "think", "thinking", "chat"}
+_IDLE = {"idle", "standby", "wait", "rest", "relax", "afk"}
+
+
+def action_words(tail: str) -> set[str]:
+    """保留复合词根，同时按编号、分隔符和驼峰边界拆词。"""
+    words = set()
+    for token in _ACTION_TOKEN.findall(tail):
+        words.add(token.casefold())
+        parts = [part.casefold() for part in _CAMEL_BOUNDARY.split(token)]
+        words.update(parts)
+        # SideStepLeft、AirSwitchOut 等复合词族仍需要相邻的两个词根。
+        words.update(a + b for a, b in zip(parts, parts[1:]))
+    return words
+
+
+def basic_action_group(words: set[str]) -> str:
+    if words & _BATTLE:
+        return "战斗"
+    if words & _MOVE:
+        return "移动"
+    if words & _STORY:
+        return "剧情"
+    if words & _IDLE:
+        return "待机"
+    return "其他"
+
 
 def describe_actions(entity: AssetEntity, *, adventure_prefix: str = "") -> None:
     """使用 Ani 命名的适配器共用的动作列表规则。"""
@@ -147,7 +178,7 @@ class GameAdapter(ABC):
         return {cleaned} if cleaned else set()
 
     def action_groups(self) -> tuple[str, ...]:
-        return ("全部", "其他")
+        return ("全部", "待机", "战斗", "移动", "剧情", "其他")
 
     def classify_texture(self, name: str) -> str:
         """通用贴图后缀，传入小写文件名。已绑定主色的贴图无需推测。"""
@@ -164,7 +195,8 @@ class GameAdapter(ABC):
         return "other"
 
     def classify_action(self, raw_name: str) -> str:
-        return "其他"
+        tail = re.split(r"_(?:ani|anim|animation)_", raw_name, maxsplit=1, flags=re.I)[-1]
+        return basic_action_group(action_words(tail))
 
     def companion_action(self, entity: AssetEntity, model: dict, entities: dict[str, AssetEntity],
                          code: str, action_name: str) -> tuple[dict, bool] | None:

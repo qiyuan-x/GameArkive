@@ -39,9 +39,9 @@ const studio = {
 };
 const panels = createStudioPanels(studio);
 const {
-  actionsForCurrentModel, primaryModelsOf, modelById, primaryModelFor, pickIdleActionForModel,
+  actionsForCurrentModel, primaryModelsOf, modelById, pickIdleActionForModel,
   resetLayerDetails, syncActionScopeButtons, syncTextureTabs, syncTransformBar, drawModels,
-  defaultActionGroupForModel, drawActionCategories, drawActions, drawMeshes, drawTextures, drawTransport,
+  defaultActionGroupForModel, drawActions, drawMeshes, drawTextures, drawTransport,
 } = panels;
 const {
   currentVariantShowcase, syncShowcaseControls, leaveShowcase, restoreStudio,
@@ -220,16 +220,20 @@ export function initStudio(cbs) {
   $('action-scope-common').addEventListener('click', () => {
     state.actionScope = 'common';
     syncActionScopeButtons();
-    drawActionCategories();
     drawActions();
   });
   $('action-scope-all').addEventListener('click', () => {
     state.actionScope = 'all';
     syncActionScopeButtons();
-    drawActionCategories();
     drawActions();
   });
 
+  for (const id of ['mesh-reset-visibility', 'mesh-show-all']) {
+    $(id).addEventListener('click', () => {
+      viewer?.resetMeshesVisibility(id === 'mesh-show-all');
+      panels.refreshLayerSelection();
+    });
+  }
   $('mesh-reset-pos').addEventListener('click', () => {
     viewer?.resetMeshOffsets(null);
     drawMeshes();
@@ -480,7 +484,6 @@ export async function openEntity(entityId) {
     updateStudioMetaLine();
 
     drawModels();
-    drawActionCategories();
     drawActions();
     drawMeshes();
     drawTextures();
@@ -503,7 +506,7 @@ export async function openEntity(entityId) {
 }
 
 async function selectModelVariant(model) {
-  if (!model || model.id === primaryModelFor(state.model)?.id) return;
+  if (!model || model.id === state.model?.id) return;
   if (state.showcaseMode) leaveShowcase();
   state.model = model;
   resetLayerDetails();
@@ -513,7 +516,6 @@ async function selectModelVariant(model) {
   state.actionGroup = defaultActionGroupForModel();
   updateStudioMetaLine();
   drawModels();
-  drawActionCategories();
   drawActions();
   syncShowcaseControls();
 

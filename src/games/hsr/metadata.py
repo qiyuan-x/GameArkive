@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from games.base import action_words, basic_action_group
 from games.mapping_store import load_mapping
 
 
@@ -222,20 +223,36 @@ def is_noise_code(code: str) -> bool:
     return low in NOISE_CODES
 
 
-def action_category(raw_name: str) -> str:
-    low = (raw_name or "").casefold()
-    tail = low.split("_ani_", 1)[-1] if "_ani_" in low else low
-    if any(k in tail for k in ("skill03", "ultra", "ultimate", "mazeskill", "technique", "exrank")):
-        return "秘技/终结技"
-    if any(k in tail for k in ("skill", "attack", "atk", "hit", "die", "dead", "stun", "break", "passive", "battle", "counter", "limbo", "revive", "hurt")):
+_ADV_POSES = {
+    "akimbo", "strikechest", "puthand", "forerake", "worry", "shrug", "covermouth",
+    "lookatphone", "watchphone", "useheadphone", "scratchhead", "backhands", "handclap",
+    "lookback", "hairflip", "happy", "sad", "angry", "bow", "bye", "praise", "laugh",
+}
+
+
+def action_category(raw_name: str, section: str = "") -> str:
+    name = raw_name or ""
+    adv = "_adv_ani_" in name.casefold()
+    enemy = section == "enemies" or name.casefold().startswith("monster_")
+    tail = re.split("_ani_", name, maxsplit=1, flags=re.I)[-1]
+    words = action_words(re.sub(r"(?<=[a-zA-Z0-9])(?:AS|BS|Loop)(?=_|$)", "", tail))
+    if words & {"ultra", "ultimate", "mazeskill", "technique", "exrank"} or re.search(
+            r"(?:^|_)skill03(?!\d)", tail, re.I):
+        return "战斗" if enemy else "秘技/终结技"
+    group = basic_action_group(words)
+    if group == "战斗" or words & {"break", "passive", "battle", "limbo"}:
         return "战斗"
-    if any(k in tail for k in ("standby", "idle", "wait", "relax", "rest")):
+    if words & {"standby", "idleshow", "resting"}:
         return "待机"
-    if any(k in tail for k in ("walk", "run", "sprint", "dash", "jump", "climb", "turn", "stop", "move", "goback")):
+    if group != "其他":
+        return group
+    if words & {"stop", "goback"}:
         return "移动"
-    if any(k in tail for k in ("ui", "team", "gacha", "lobby", "detail", "photo", "pose")):
+    if words & {"ui", "team", "gacha", "lobby", "detail", "photo", "pose"}:
         return "展示"
-    if any(k in tail for k in ("story", "talk", "hold", "sit", "emote", "smile", "think", "nod", "wave", "adv_")):
+    if words & {"mazedetect", "mazealert"}:
+        return "战斗"
+    if words & {"hold", "sit", "nod", "wave"} or (adv and words & _ADV_POSES):
         return "剧情"
     return "其他"
 

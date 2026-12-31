@@ -7,7 +7,7 @@ from pathlib import Path
 
 from core.fs_utils import is_reparse, walk_package_files
 from core.contracts import AssetEntity, GameDetectResult, LibrarySnapshot, SectionSpec, safe_name
-from games.base import GameAdapter, describe_actions
+from games.base import GameAdapter, action_words, describe_actions
 from . import catalog as rules
 
 
@@ -25,7 +25,9 @@ KNOWN_ANIMESTUDIO_PROFILES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = 
 
 WEAPON_RE = re.compile(r"(?:^|_)weapon\d*(?:_|$)", re.I)
 ANIMATION_RE = re.compile(r"^(.+)_(?:ani|anim|animation)_(.+)$", re.I)
-MOTION_RE = re.compile(r"^(?:(.+)_)?((?:idle|standby|walk|run|jump|attack|hit|death)\d*(?:_.*)?)$", re.I)
+MOTION_RE = re.compile(
+    r"^(?:(.+)_)?((?:idle|standby|walk|run|jump|attack|hit|death|skill|dash|sprint|talk|dialog(?:ue)?|emote)\d*(?:_.*)?)$", re.I,
+)
 
 
 def _match_known_profile(root: Path):
@@ -58,7 +60,7 @@ def _pick_generic_idle(clips: list[dict]) -> str:
     bad_re = re.compile(r"(?:^|_)(?:floater|ac|facial|blink|weapon|camera|afk)(?:$|_)", re.I)
     for item in clips:
         tail = item["short_name"].casefold()
-        if "idle" not in tail and "standby" not in tail:
+        if not action_words(item["short_name"]) & {"idle", "standby"}:
             continue
         if bad_re.search(tail):
             continue
@@ -79,7 +81,7 @@ class GenericUnityAdapter(GameAdapter):
     name = "通用 Unity 游戏"
     bridge_game_type = "Normal"
     default_shader = "textured"
-    catalog_salt = "unity-generic-v4"
+    catalog_salt = "unity-generic-v5"
 
     def sections(self) -> list[SectionSpec]:
         return rules.sections()
@@ -172,7 +174,7 @@ class GenericUnityAdapter(GameAdapter):
             if not match:
                 continue
             owner, short = match.groups()
-            if owner:
+            if owner and (owner.casefold() in models or owner.casefold() not in ("anim", "ani", "animation")):
                 key = owner.casefold()
             else:
                 # 无主语的 Idle、Walk 等仅在同一源文件和 CAB 内有唯一候选时关联。
@@ -219,7 +221,7 @@ class GenericUnityAdapter(GameAdapter):
                 version=version,
                 models=formatted_models,
                 actions={
-                    c["id"]: {**c, "label": c["name"], "variant": "", "group": "其他"}
+                    c["id"]: {**c, "label": c["name"], "variant": "", "group": self.classify_action(c["short_name"])}
                     for c in unique_clips
                 },
                 native=catalog,

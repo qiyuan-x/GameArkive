@@ -78,7 +78,7 @@ class ZzzAdapter(GameAdapter):
     preview_texture_slots = TEXTURE_SLOTS
     preview_material_properties = MATERIAL_PROPERTIES
     default_shader = "toon"
-    catalog_salt = "v3"
+    catalog_salt = "v4"
 
     def companion_action(self, entity: AssetEntity, model: dict, entities: dict[str, AssetEntity],
                          code: str, action_name: str) -> tuple[dict, bool] | None:
@@ -223,7 +223,7 @@ class ZzzAdapter(GameAdapter):
 
         classified = []
         for item in candidates:
-            kind = _component_kind(item["name"])
+            kind = _component_kind(item["name"], int(item.get("comps", 0)))
             if is_prop and kind == "actor":
                 kind = "prop"
             classified.append({**item, "component_kind": kind, "is_weapon": kind == "weapon",

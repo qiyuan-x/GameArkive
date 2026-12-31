@@ -98,7 +98,7 @@ export class ViewerMotion {
       if (!nextClip && this.companionActions.has(col.bipName)) continue;
       const driven = this.activeClipTrackRoots.has(col.bipName);
       const expressions = nextClip || (this._uiCam.inUpgradeView && driven);
-      if (!expressions && (driven || !this.meshItems.some(m => m.ownerRig === col.bipName && m.manualVisibility))) continue;
+      if (!expressions && (driven || !this.meshItems.some(m => m.ownerRig === col.bipName && m.visible))) continue;
       out.push({ actorCode: col.actorCode, bipName: col.bipName });
     }
     return out;

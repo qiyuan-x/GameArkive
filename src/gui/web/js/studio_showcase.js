@@ -139,7 +139,10 @@ export function createStudioShowcase(studio, panels) {
     state.showcaseMode = false;
     state.showcaseTab = null;
     state.showcasePose = null;
-    if (saved) state.model = saved.model;
+    if (saved) {
+      state.model = saved.model;
+      panels.drawModels();
+    }
     if (saved?.mode !== 'motion') studio.viewer?.exitShowcaseCamera(false);
     syncShowcaseControls();
     return saved;
@@ -185,6 +188,7 @@ export function createStudioShowcase(studio, panels) {
       ? [ui, primary] : [primary];
     for (const model of candidates) {
       state.model = model;
+      panels.drawModels();
       const loaded = state.loadedModelId === model.id
         ? await switchShowcaseTab(initialTab, { immediate: true })
         : await showPreview(loopAction, false, { forceReloadModel: true, keepShowcase: true });

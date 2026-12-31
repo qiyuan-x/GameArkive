@@ -316,9 +316,9 @@ function buildEntityCard(item, sectionIdOverride = '') {
   });
   banner.append(refreshBtn);
 
-  if ((item.variants || []).length > 1) {
+  if (item.model_count > 1) {
     const badges = el('div', 'card-badges');
-    badges.append(el('span', 'mini-badge', `${item.variants.length}`));
+    badges.append(el('span', 'mini-badge', `${item.model_count}`));
     banner.append(badges);
   }
 

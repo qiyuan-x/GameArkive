@@ -159,7 +159,7 @@ def assemble_actions(sec_id, gkey, raw_clips, detected_body_type, shared_adv_cli
             "variant": "" if c_var in ("", "00") else c_var,
             "variant_key": "" if c_var in ("", "00") else c_var.casefold(),
             "motion_base": rig,
-            "group": action_category(cname),
+            "group": action_category(cname, sec_id),
         }
         if base:
             act["base_clip"] = {
@@ -169,4 +169,13 @@ def assemble_actions(sec_id, gkey, raw_clips, detected_body_type, shared_adv_cli
             act["requires_base_clip"] = True
         actions[c_ent["id"]] = act
         clip_list_for_idle.append(act)
+    # 只在同实体有效动作中配对，保留前缀中的骨架、编号和 Adv 命名空间。
+    by_name = {a["name"]: a for a in actions.values()}
+    for name in by_name:
+        if not name.endswith("Loop"):
+            continue
+        stem = name[:-4]
+        if stem and not stem.endswith("_") and stem + "AS" in by_name and stem + "BS" in by_name:
+            for suffix in ("AS", "BS"):
+                by_name[stem + suffix]["action_role"] = "aux"
     return actions, clip_list_for_idle

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from core.contracts import AssetEntity, safe_name, stable_id
+from core.contracts import AssetEntity, link_scene_model, safe_name, stable_id
 from . import catalog as rules
 from .metadata import (
     canonical_code, display_info, enemy_info, enemy_variant, form_name, npc_info, skin_name,
@@ -34,6 +34,29 @@ def _enemy_kind(name: str) -> str:
     if WEAPON_RE.search(name):
         return "weapon"
     return "attachment" if ATTACHMENT_RE.search(name) else "actor"
+
+
+def _link_scenes(section, candidates, models):
+    roots = [models[entry["id"]] for _, _, tag, entry in candidates if tag == "main"]
+    if section == "characters":
+        by_variant = {(m["motion_base"], m["variant_key"]): m for m in roots}
+        for m in models.values():
+            root = by_variant.get((m["motion_base"], m["variant_key"]))
+            if root and m["scene_key"] == "render":
+                link_scene_model(root, m)
+    elif section == "enemies":
+        actors = {m["name"].casefold(): m for m in roots if not m["static_only"]}
+        for m in models.values():
+            name = m["name"].casefold()
+            suffix = re.search(r"_(dl_model|model|model_lod)$", name)
+            if not suffix or m["static_only"]:
+                continue
+            root = actors.get(name[:suffix.start()])
+            if not root or root["motion_base"] != m["motion_base"] or root["variant_key"] != m["variant_key"]:
+                continue
+            m["scene_key"] = "lod" if suffix[1] == "model_lod" else "model"
+            m["scene_label"] = {"model": "模型", "dl_model": "DL 模型", "model_lod": "低模"}[suffix[1]]
+            link_scene_model(root, m)
 
 
 def group_models(model_groups, clip_groups):
@@ -162,6 +185,7 @@ def build_entity(adapter, catalog, version, sec_id, gkey, deduped, actions, clip
             "idle_action_id": idle,
         }
 
+    _link_scenes(sec_id, deduped, formatted_models)
     showcase = _build_hsr_showcase(clip_list_for_idle, formatted_models) if sec_id == "characters" else None
     rid = f'{catalog["id"]}:hsr:{sec_id}:{safe_name(gkey).lower()}'
     entity = AssetEntity(

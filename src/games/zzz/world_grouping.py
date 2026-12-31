@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from core.contracts import AssetEntity, safe_name
+from core.contracts import AssetEntity, link_scene_model, safe_name
 from games.base import source_order
 from . import catalog as rules
 from .metadata import (
@@ -50,13 +50,47 @@ MONSTER_MODEL_NOISE_RE = re.compile(
 )
 
 
-def _component_kind(name: str) -> str:
+_MONSTER_PART = re.compile(
+    r"_(?:tou|datui|dabi|xiaobi|xiaotui|xiasheng|shangshen|arm|leg|cannon|face|hair|hairshadow|eyebrow)"
+    r"(?:_[lr])?(?:_\d+)?(?:_lod\d+)?$", re.I,
+)
+
+
+def _component_kind(name: str, comps: int = 0) -> str:
     if re.search(r"_weapon\d*(?:_|$)", name, re.I):
         return "weapon"
     if (name.casefold().startswith("bangboo_eousskin_")
             or re.search(r"_(?:floater\d*|head|funnel|trap|horse|motorcycles)(?:_|$)", name, re.I)):
         return "attachment"
+    if 0 < comps <= 3:
+        owner = re.match(r"^(?:Avatar_)?Monster_[^_]+", name, re.I)
+        if owner and _MONSTER_PART.search(name, owner.end()):
+            return "attachment"
     return "actor"
+
+
+_SCENES = {
+    "npcs": {"ui", "inlevel"},
+    "bangboos": {"ui", "npc", "autobattle"},
+    "enemies": {"avatar", "ui", "npc", "maincity", "lod"},
+}
+
+
+def _link_scenes(section: str, models: dict) -> dict:
+    by_name = {m["name"].casefold(): m for m in models.values()}
+    for name, m in sorted(by_name.items(), key=lambda pair: len(pair[0])):
+        if m["scene_key"] not in _SCENES.get(section, ()):
+            continue
+        root = by_name.get(name.rpartition("_")[0])
+        if not root or root.get("is_scene_alt") or root.get("motion_base") != m.get("motion_base"):
+            continue
+        if m["scene_key"] == "lod":
+            m.update(component_kind=root["component_kind"], static_only=root["static_only"],
+                     is_weapon=root["is_weapon"], idle_action_id=root["idle_action_id"])
+        elif root["component_kind"] != m["component_kind"]:
+            continue
+        link_scene_model(root, m)
+    return next(m for m in models.values() if not m.get("is_scene_alt"))
 
 
 def _has_body_motion(clip: dict) -> bool:
@@ -120,7 +154,7 @@ def add_npcs(adapter, catalog, version, npc_groups, bangboo_groups, entities, se
             aux_cabs = adapter._collect_aux_cabs(catalog, g["aux_keys"])
             formatted_models = adapter._simple_models(
                 catalog, g["models"], code, prefix_re, g["aux_keys"], idle_id, is_prop)
-            primary = next(iter(formatted_models.values()))
+            primary = _link_scenes(section, formatted_models)
             entity = AssetEntity(
                 id=rid,
                 section=section,
@@ -186,9 +220,38 @@ def add_wengines(adapter, catalog, version, wengine_groups, entities, sections) 
     sections["wengines"] = [ent for _, ent in wengine_pairs]
 
 
+def _enemy_families(groups):
+    """无共同根、无共用动作且多个子族各有根和编号时，才拆分上层命名空间。"""
+    for key, group in groups.items():
+        rows = group["models"] or group["fallback_models"]
+        names = {m["name"].casefold() for m in rows}
+        if group["models"]:
+            # 只补回已有精确主根的场景候选，不放行其它噪声节点。
+            rows = rows + [m for m in group["fallback_models"]
+                           if re.search(r"_(?:UI|LOD\d+)$", m["name"], re.I)
+                           and m["name"].casefold().rpartition("_")[0] in names]
+        families, roots, numbered = {}, {}, set()
+        if not group["clips"]:
+            for m in rows:
+                match = re.fullmatch(r"Monster_([^_]+_[A-Za-z][A-Za-z0-9]*)(?:_(\d+))?", m["name"], re.I)
+                if not match:
+                    families.clear()
+                    break
+                family = match[1].casefold()
+                families.setdefault(family, []).append(m)
+                if match[2]:
+                    numbered.add(family)
+                else:
+                    roots[family] = match[1]
+        if families and len(numbered) >= 2 and roots.keys() == families.keys():
+            for family, members in families.items():
+                yield family, {**group, "code": roots[family]}, members
+        else:
+            yield key, group, rows
+
+
 def add_enemies(adapter, catalog, version, enemy_groups, entities, sections) -> None:
-    for m_key, m_grp in enemy_groups.items():
-        raw_models = m_grp["models"] or m_grp["fallback_models"]
+    for m_key, m_grp, raw_models in _enemy_families(enemy_groups):
         if not raw_models:
             continue
         code = m_grp["code"]
@@ -201,12 +264,15 @@ def add_enemies(adapter, catalog, version, enemy_groups, entities, sections) -> 
 
         rid = f'{catalog["id"]}:zzz:enemies:{m_key}'
         enemy_keys = {f"monster_{m_key}", m_key}
+        if "_" in m_key:
+            parent = m_key.partition("_")[0]
+            enemy_keys.update((parent, f"monster_{parent}"))
         mon_cn, mon_en, mon_loc = enemy_info(code)
         helper = re.fullmatch(r"S[ACE]?\d+|Show\d+|Base|Default|FocusPoint|Head|Core|Special|Boss", code, re.I)
         section = "props" if helper else "enemies"
         formatted_models = adapter._simple_models(
             catalog, raw_models, code, r"^(?:Avatar_)?Monster_", enemy_keys, enemy_idle_id, bool(helper))
-        primary = next(iter(formatted_models.values()))
+        primary = _link_scenes(section, formatted_models)
         if helper:
             mon_cn, mon_en, mon_loc = prop_info(code, (mon_cn, mon_en, mon_loc))
         entity = AssetEntity(

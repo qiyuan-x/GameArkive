@@ -246,7 +246,8 @@ export class ViewerCamera {
     return {
       ...this._cameraPose(), playing: this.playing, time: this.time,
       transforms: this.hasMovedMeshes() ? this._captureAllTransformsSnapshot() : null,
-      layers: this.meshItems.map(({ manualVisibility, formVisible }) => ({ manualVisibility, formVisible })),
+      collections: new Map(this.collections.map(c => [c.id, c.enabled])),
+      layers: this.meshItems.map(item => item.manualVisibility),
     };
   }
 
@@ -254,7 +255,8 @@ export class ViewerCamera {
     if (!view || !this.model) return;
     this._uiCam.active = false;
     this._uiCam.inUpgradeView = false;
-    for (const item of this.meshItems) Object.assign(item, view.layers[item.index]);
+    for (const col of this.collections) col.enabled = view.collections.get(col.id);
+    for (const item of this.meshItems) item.manualVisibility = view.layers[item.index];
     applyRigVisibility(this.meshItems, this.collections, this.activeClipTrackRoots);
     this._syncOutlineVisibility();
     this._restoreAllTransformsSnapshot(view.transforms);

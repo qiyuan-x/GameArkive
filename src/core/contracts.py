@@ -91,6 +91,17 @@ def action_role(action: dict) -> str:
     return action.get("action_role") or ("showcase_transition" if action.get("is_showcase") else "common")
 
 
+def link_scene_model(primary: dict, alternate: dict) -> None:
+    """只折叠导航。保留首个场景的稳定键，同场景其它来源用模型 ID 区分。"""
+    scenes = primary.setdefault("scene_models", {primary["scene_key"]: primary["id"]})
+    key = alternate["scene_key"]
+    if key in scenes:
+        key = f'{key}:{alternate["id"]}'
+    scenes[key] = alternate["id"]
+    alternate["is_scene_alt"] = True
+    alternate["parent_variant_key"] = primary["variant_key"]
+
+
 @dataclass
 class AssetEntity:
     """跨游戏统一的 3D 资产实体（角色 / NPC / 武器 / 怪物 / 场景物件等）。"""
@@ -138,7 +149,7 @@ class AssetEntity:
             "search_aliases": list(self.search_aliases),
             "code": self.code,
             "native_name": native_name,
-            "model_names": [m["name"] for m in primary_models],
+            "model_names": [m["name"] for m in self.models.values()],
             "has_cn": self.has_localized_name,
             "version": self.version,
             "variants": variants,

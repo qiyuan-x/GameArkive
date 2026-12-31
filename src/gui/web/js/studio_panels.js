@@ -90,6 +90,17 @@ function mappedHeading(extra = '') {
   return [owner, extra !== owner ? extra : ''].filter(Boolean).join(' · ');
 }
 
+function modelHeading(model) {
+  if (state.entity.section === 'enemies' && model.form_name) return model.form_name;
+  const verified = model.skin_name || model.form_name;
+  if (verified) return mappedHeading(verified);
+  const variant = model.variant || model.variant_key;
+  const label = model.variant_label && model.variant_label !== '默认外观' ? model.variant_label : variant;
+  if (!label || /^(origin|default|original)$/i.test(label)) return mappedHeading() || model.name;
+  if (label === model.name) return model.name;
+  return mappedHeading(/^\d/.test(label) ? `变体 ${label}` : label);
+}
+
 export function createStudioPanels(studio) {
   const { activeCatalog, setPopover, selectModelVariant, syncLayerAnimations, showPreview } = studio;
   const expandedCollections = new Set();
@@ -129,15 +140,15 @@ export function createStudioPanels(studio) {
     const visible = studio.viewer.getCollectionsSummary().filter(col => col.visible);
     const altIdle = activeCatalog().altIdle?.(visible, actionsForCurrentModel());
     const nextId = altIdle?.id || '';
-    if (phaseIdleId === nextId || state.showcaseMode) {
-      if (!state.changing && state.action && studio.viewer.getCompanionActors().length) {
-        syncLayerAnimations(state.revision, state.action, true);
-      }
-      return;
+    if (!state.showcaseMode && phaseIdleId !== nextId) {
+      const wasIdle = !state.action || state.action.id === pickIdleActionForModel(state.model)?.id;
+      phaseIdleId = nextId;
+      const idle = pickIdleActionForModel(state.model);
+      if (wasIdle && !state.changing && idle) return showPreview(idle, false);
     }
-    phaseIdleId = nextId;
-    const idle = pickIdleActionForModel(state.model);
-    if (idle) showPreview(idle, false);
+    if (!state.changing && state.action && studio.viewer.getCompanionActors().length) {
+      syncLayerAnimations(state.revision, state.action, true);
+    }
   }
 
   function syncTransformBar() {
@@ -165,12 +176,13 @@ export function createStudioPanels(studio) {
       return;
     }
 
-    list.replaceChildren(...models.map(m => {
+    const titles = models.map(modelHeading);
+    const duplicates = new Set(titles.filter((t, i) => titles.indexOf(t) !== i));
+    list.replaceChildren(...models.map((m, i) => {
       const active = m.id === currentPrimary?.id;
       const card = selectableCard(active ? 'variant-group active' : 'variant-group', () => selectModelVariant(m));
       card.setAttribute('aria-pressed', String(active));
-      const title = state.entity.section === 'enemies' && m.form_name
-        ? m.form_name : mappedHeading(m.skin_name || m.form_name);
+      const title = duplicates.has(titles[i]) ? `${titles[i]} · ${m.name}` : titles[i];
       const head = el('div', 'variant-head');
       head.append(el('b', '', title || m.name));
       const kind = m.skin_name ? '时装' : ({ mech: '机甲', attachment: '部件', weapon: '武器' }[m.component_kind]);
@@ -180,7 +192,27 @@ export function createStudioPanels(studio) {
       else if (!m.variant_key && models.length > 1) head.append(el('span', 'art2d-tag', '默认'));
       card.title = m.name;
       card.append(head);
-      if (title && title !== m.name) card.append(el('span', 'variant-native', m.name));
+      if (title && !title.includes(m.name)) card.append(el('span', 'variant-native', m.name));
+      const scenes = [...new Set([m.id, ...Object.values(m.scene_models || {})])]
+        .map(id => modelById(id)).filter(Boolean);
+      if (scenes.length > 1) {
+        const pills = el('div', 'scene-pills');
+        const labels = scenes.map(s => s.scene_label || s.scene_key || '常规');
+        scenes.forEach((scene, index) => {
+          const selected = scene.id === state.model?.id;
+          const label = labels[index];
+          const text = labels.indexOf(label) === labels.lastIndexOf(label)
+            ? label : `${label} · 来源 ${index + 1}`;
+          const pill = btn(text, ev => {
+            ev.stopPropagation();
+            return selectModelVariant(scene);
+          }, selected ? 'scene-pill active' : 'scene-pill');
+          pill.title = scene.name;
+          pill.setAttribute('aria-pressed', String(selected));
+          pills.append(pill);
+        });
+        card.append(pills);
+      }
       return card;
     }));
   }
@@ -192,16 +224,13 @@ export function createStudioPanels(studio) {
     return '全部';
   }
 
-  function scopedActions() {
-    const all = actionsForCurrentModel();
+  function scopedActions(all = actionsForCurrentModel()) {
     if (state.actionScope === 'all') return all;
     return all.filter(isCommonAction);
   }
 
-  function drawActionCategories() {
+  function drawActionCategories(allActions, actions) {
     const wrap = $('action-categories');
-    const allActions = actionsForCurrentModel();
-    const actions = scopedActions();
     const commonBtn = $('action-scope-common');
     const allBtn = $('action-scope-all');
     if (commonBtn) commonBtn.textContent = `常用 (${allActions.filter(isCommonAction).length})`;
@@ -210,6 +239,7 @@ export function createStudioPanels(studio) {
     const groups = state.entity?.action_groups?.length ? state.entity.action_groups : ['全部', '其他'];
     const counts = new Map();
     for (const a of actions) counts.set(a.group, (counts.get(a.group) || 0) + 1);
+    if (!counts.has(state.actionGroup)) state.actionGroup = '全部';
 
     wrap.replaceChildren(...groups
       .filter(g => g === '全部' || (counts.get(g) || 0) > 0)
@@ -217,7 +247,6 @@ export function createStudioPanels(studio) {
         const label = g === '全部' ? `全部 (${actions.length})` : `${g} (${counts.get(g)})`;
         return btn(label, () => {
           state.actionGroup = g;
-          drawActionCategories();
           drawActions();
         }, state.actionGroup === g ? 'active' : '');
       }));
@@ -226,14 +255,13 @@ export function createStudioPanels(studio) {
   function drawActions() {
     const list = $('action-list');
     const query = $('action-search').value.trim().toLowerCase();
-    const actions = query ? actionsForCurrentModel() : scopedActions();
+    const all = actionsForCurrentModel();
+    const matches = query ? all.filter(a =>
+      `${actionTitle(a)} ${a.name} ${a.group}`.toLowerCase().includes(query)) : all;
+    const actions = scopedActions(matches);
+    drawActionCategories(matches, actions);
     const defaultIdle = pickIdleActionForModel(state.model);
-    const visible = actions.filter(a => {
-      if (state.actionGroup !== '全部' && a.group !== state.actionGroup) return false;
-      if (!query) return true;
-      const shortName = actionTitle(a);
-      return `${shortName} ${a.name} ${a.group}`.toLowerCase().includes(query);
-    });
+    const visible = actions.filter(a => state.actionGroup === '全部' || a.group === state.actionGroup);
 
     // 默认站立待机置顶，便于一键切回默认站姿
     if (defaultIdle) {
@@ -241,8 +269,6 @@ export function createStudioPanels(studio) {
       if (idx > 0) {
         const [picked] = visible.splice(idx, 1);
         visible.unshift(picked);
-      } else if (idx < 0 && !query && state.actionGroup === '待机') {
-        visible.unshift(defaultIdle);
       }
     }
 
@@ -282,7 +308,7 @@ export function createStudioPanels(studio) {
     }
 
     if (!nodes.length) {
-      list.replaceChildren(el('p', 'muted', actions.length ? '无匹配动作' : '该模型暂无动作'));
+      list.replaceChildren(el('p', 'muted', all.length ? '无匹配动作' : '该模型暂无动作'));
       return;
     }
     list.replaceChildren(...nodes);
@@ -333,7 +359,7 @@ export function createStudioPanels(studio) {
       if (col.code && col.code !== col.label) title.append(el('span', 'variant-native', col.code));
       colHead.append(caret, title, el('span', 'collection-count', colMeshes.length));
       const colEye = makeEyeButton(col.visible, () => {
-        studio.viewer?.setCollectionVisible(col.id, !col.visible, col.kind === 'form' && !col.visible);
+        studio.viewer?.setCollectionVisible(col.id, !col.visible);
         refreshLayerSelection();
       }, (col.visible ? '隐藏' : '显示') + col.label);
       colEye.disabled = !col.available && !col.visible;
@@ -490,7 +516,7 @@ export function createStudioPanels(studio) {
 
   return {
     actionsForCurrentModel, primaryModelsOf, modelById, primaryModelFor, pickIdleActionForModel,
-    resetLayerDetails, syncActionScopeButtons, syncTextureTabs, syncTransformBar, drawModels,
-    defaultActionGroupForModel, drawActionCategories, drawActions, drawMeshes, drawTextures, drawTransport,
+    resetLayerDetails, refreshLayerSelection, syncActionScopeButtons, syncTextureTabs, syncTransformBar, drawModels,
+    defaultActionGroupForModel, drawActions, drawMeshes, drawTextures, drawTransport,
   };
 }

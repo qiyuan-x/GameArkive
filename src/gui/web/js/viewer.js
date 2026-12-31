@@ -4,7 +4,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import {
-  defaultRig, applyRigVisibility, setRigVisibility, syncStowedMeshes, indexRigBindings,
+  defaultRig, applyRigVisibility, syncStowedMeshes, indexRigBindings,
 } from './rig_binding.mjs';
 import { bindPreviewMeshes } from './skin_binding.mjs';
 import { rendererFor } from './games/renderers.mjs';
@@ -316,35 +316,36 @@ export class ModelViewer {
 
   setMeshVisible(index, visible) {
     const item = this.meshItems[index];
-    if (!item) return;
-    setRigVisibility(item, Boolean(visible));
-    this._syncOutlineVisibility();
-    this.draw();
+    if (item) this._setPartsVisible([item], visible);
   }
 
   setLayerVisible(layerName, visible, collectionId = null) {
-    for (const item of this.meshItems) {
-      if (item.layer === layerName && (!collectionId || item.collectionId === collectionId)) {
-        setRigVisibility(item, Boolean(visible));
-      }
-    }
-    this._syncOutlineVisibility();
-    this.draw();
+    const parts = this.meshItems.filter(item =>
+      item.layer === layerName && (!collectionId || item.collectionId === collectionId));
+    this._setPartsVisible(parts, visible);
   }
 
-  setCollectionVisible(collectionId, visible, exclusive = false) {
-    for (const item of this.meshItems) {
-      const shared = collectionId === 'col:alt' && item.sharedWithAlt;
-      const belongs = item.collectionId === collectionId || shared;
-      if (!exclusive && !belongs) continue;
-      if (exclusive) {
-        item.formVisible = belongs && visible;
-        item.manualVisibility = undefined;
-      } else {
-        setRigVisibility(item, visible && item.defaultVisible);
+  _setPartsVisible(parts, visible) {
+    for (const item of parts) {
+      // 显式打开被父级遮挡的子项时，同时解锁它所属的集合。
+      if (visible && item.collectionHidden) {
+        const parent = this.collections.find(c => c.id === item.collectionId);
+        parent.enabled = true;
       }
+      item.manualVisibility = Boolean(visible);
     }
-    if (exclusive) applyRigVisibility(this.meshItems, this.collections, this.activeClipTrackRoots);
+    this._refreshVisibility();
+  }
+
+  setCollectionVisible(collectionId, visible) {
+    const col = this.collections.find(c => c.id === collectionId);
+    if (!col) return;
+    col.enabled = Boolean(visible);
+    this._refreshVisibility();
+  }
+
+  _refreshVisibility() {
+    applyRigVisibility(this.meshItems, this.collections, this.activeClipTrackRoots);
     this._syncOutlineVisibility();
     this.draw();
   }
@@ -364,13 +365,11 @@ export class ModelViewer {
   }
 
   resetMeshesVisibility(showAll = false) {
+    for (const col of this.collections) col.enabled = showAll ? true : undefined;
     for (const item of this.meshItems) {
       item.manualVisibility = showAll ? true : undefined;
-      item.formVisible = undefined;
     }
-    applyRigVisibility(this.meshItems, this.collections, this.activeClipTrackRoots);
-    this._syncOutlineVisibility();
-    this.draw();
+    this._refreshVisibility();
     return this.getMeshSummary();
   }
 
@@ -382,7 +381,7 @@ export class ModelViewer {
       count: c.indices.length,
       kind: c.kind,
       available: c.indices.some(i => this.meshItems[i]?.defaultVisible),
-      visible: c.indices.some(i => this.meshItems[i]?.visible && !this.meshItems[i].sharedWithAlt),
+      visible: c.enabled ?? c.indices.some(i => this.meshItems[i]?.visible),
       moving: this.selectedMove?.type === 'collection' && this.selectedMove.id === c.id,
     }));
   }

@@ -103,7 +103,7 @@ class HsrAdapter(GameAdapter):
     preview_non_diffuse_patterns = materials.NON_DIFFUSE_PATTERNS
     executable_names = ("StarRail.exe",)
     default_shader = "toon"
-    catalog_salt = "v3"
+    catalog_salt = "v4"
 
     def preview_material_version(self, model: dict) -> int:
         return materials.MATERIAL_VERSION

@@ -42,18 +42,26 @@ export function applyRigVisibility(items, collections, driven) {
   // 静姿没有驱动轨时只展示主体；可以用图层小眼睛单独查看其它骨架。
   if (!active.length && actors.length) active.push(actors[0]);
   const inactive = new Set(actors.filter(c => !active.includes(c)).map(c => c.bipName));
+  const byId = new Map();
+  for (const col of collections) {
+    if (col.kind === 'form') col.enabled ??= col.indices.some(i => !items[i].initiallyHidden);
+    byId.set(col.id, col);
+  }
   for (const item of items) {
-    const visible = !inactive.has(item.ownerRig) && (item.formVisible ?? !item.initiallyHidden) && item.defaultVisible;
-    item.autoVisible = visible;
+    const parent = byId.get(item.collectionId);
+    const shared = item.sharedWithAlt && byId.get('col:alt')?.enabled;
+    item.collectionHidden = parent?.enabled === false && !shared;
+    const drivenOrSelected = parent?.enabled ?? (!inactive.has(item.ownerRig) && !item.initiallyHidden);
+    item.autoVisible = Boolean(drivenOrSelected || shared) && item.defaultVisible;
     setRigVisibility(item, item.manualVisibility);
   }
 }
 
-// 小眼睛优先于动作的自动显隐；重置图层时清除手动选择。
+// 父级关闭只遮挡，不改写子项手选；手选优先于动作和收纳状态。
 export function setRigVisibility(item, manual) {
   item.manualVisibility = manual;
   const auto = item.autoVisible ?? (item.defaultVisible && !item.initiallyHidden);
-  item.node.visible = item.visible = manual ?? (auto && !item.stowedHidden);
+  item.node.visible = item.visible = !item.collectionHidden && (manual ?? (auto && !item.stowedHidden));
 }
 
 // 只取指定骨架的轨道。禁止重复写主动作、共享根和其他角色的节点。

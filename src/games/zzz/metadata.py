@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from games.base import action_words, basic_action_group
 from games.mapping_store import load_mapping
 
 
@@ -386,6 +387,12 @@ def model_scene_info(asset_name: str, is_weapon: bool = False) -> tuple[str, str
         return "combat", "战斗"
     if lowered.endswith("_root"):
         return "root", "根模型"
+    suffix = lowered.rsplit("_", 1)[-1]
+    labels = {"inlevel": "关卡", "npc": "NPC", "autobattle": "自动战斗", "avatar": "角色"}
+    if suffix in labels:
+        return suffix, labels[suffix]
+    if re.fullmatch(r"lod\d+", suffix):
+        return "lod", suffix.upper()
     return "combat", "常规"
 
 
@@ -421,21 +428,31 @@ def variant_label(variant: str, role_code: str = "") -> str:
 
 
 def action_category(name: str) -> str:
-    lowered = (name or "").casefold()
-    tail = lowered.split("_ani_", 1)[-1] if "_ani_" in lowered else lowered
-    if tail.startswith("ui_") or any(x in tail for x in ("gacha", "mainpage", "showcase", "charsel", "select", "menu", "signalsearch", "gal_", "photo", "pose", "sit", "lean", "listen", "confront", "detail", "equipment")):
+    tail = re.split("_ani_", name or "", maxsplit=1, flags=re.I)[-1]
+    tail = re.sub(r"^P\d+_", "", tail, flags=re.I)
+    namespace = tail.partition("_")[0].casefold()
+    words = action_words(tail)
+    if namespace == "ui":
         return "展示"
-    if any(x in tail for x in ("attack", "parry", "burst", "finish", "switchin", "switchout", "combat", "qte", "skill", "evade_counter", "counter", "assist", "hit_", "hitfly", "death", "dead", "stun", "shoot", "charge", "debuff")):
+    if namespace == "galgame":
+        return "待机" if "idle" in words else "剧情"
+    if namespace == "gal" or words & {
+        "gacha", "mainpage", "showcase", "charsel", "select", "menu", "signalsearch", "photo",
+        "pose", "sit", "lean", "listen", "confront", "confrontation", "detail", "equipment",
+    }:
+        return "展示"
+    if words & {
+        "parry", "burst", "finish", "switchin", "switchout", "combat", "qte", "assist", "hitfly",
+        "shoot", "charge", "debuff", "reflectbullet", "reflectbullect", "mattk", "countered",
+    } or (namespace == "autobattle" and "grab" in words):
         return "战斗"
-    if any(x in tail for x in ("walk", "run", "sprint", "dash", "evade", "dodge", "move", "turn", "climb", "jump")):
+    if words & {"turnback", "dashing"}:
         return "移动"
-    if any(x in tail for x in ("story", "happy", "angry", "sad", "shy", "surprised", "think", "talk", "dialog", "emote", "perform", "cutscene")):
+    if words & {"happy", "angry", "sad", "shy", "surprised", "perform"} or (
+            namespace == "maincity" and words & {"positive", "hesitate"}):
         return "剧情"
-    if any(x in tail for x in ("idle", "afk", "stand0", "stand_idle", "standby")) and not any(x in tail for x in ("photo", "lookingpose", "standingpose", "touchingpose")):
-        return "待机"
-    if "stand" in tail:
-        return "待机"
-    return "其他"
+    group = basic_action_group(words)
+    return "待机" if group == "其他" and "stand" in words else group
 
 
 def action_label(raw_name: str, role_code: str = "", variant: str = "") -> str:
