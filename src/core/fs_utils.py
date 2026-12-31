@@ -13,31 +13,45 @@ def is_reparse(path: Path) -> bool:
     return _linked(path.lstat())
 
 
+def safe_entries(folder: Path):
+    """浅层枚举，元信息来自目录项，不跟随链接或目录联接。"""
+    try:
+        if is_reparse(folder):
+            return
+        with os.scandir(folder) as listing:
+            for entry in listing:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not _linked(info):
+                    yield entry, info
+    except OSError:
+        return
+
+
+def safe_subdir(root: Path, relative: str) -> Path | None:
+    """逐级检查，不能经由中间联接访问外部的 Blocks 或 Windows。"""
+    for part in Path(relative).parts:
+        root = root / part
+        if not root.is_dir() or is_reparse(root):
+            return None
+    return root
+
+
 def walk_package_files(base: Path, exts: set[str], min_bytes: int = 1024,
                        file_stats: dict | None = None, *, recursive: bool = True) -> list[Path]:
     found = []
     pending = [base]
     while pending:
-        folder = pending.pop()
-        try:
-            if is_reparse(folder):
-                continue
-            with os.scandir(folder) as listing:
-                for entry in listing:
-                    try:
-                        info = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if _linked(info):
-                        continue
-                    if recursive and stat.S_ISDIR(info.st_mode):
-                        pending.append(Path(entry.path))
-                    elif stat.S_ISREG(info.st_mode) and info.st_size >= min_bytes:
-                        path = Path(entry.path)
-                        if path.suffix.lower() in exts:
-                            found.append(path)
-                            if file_stats is not None:
-                                file_stats[path] = [info.st_size, info.st_mtime_ns]
-        except OSError:
-            continue
+        for entry, info in safe_entries(pending.pop()):
+            if recursive and stat.S_ISDIR(info.st_mode):
+                if entry.name.casefold() not in ("chunk", "ldiff"):
+                    pending.append(Path(entry.path))
+            elif stat.S_ISREG(info.st_mode) and info.st_size >= min_bytes:
+                path = Path(entry.path)
+                if path.suffix.lower() in exts:
+                    found.append(path)
+                    if file_stats is not None:
+                        file_stats[path] = [info.st_size, info.st_mtime_ns]
     return sorted(found)

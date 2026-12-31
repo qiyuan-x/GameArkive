@@ -121,6 +121,12 @@
     "sunbringer": "艾尔妲",
     "seedsr": "老席德"
   },
+  "forms": {
+    "aria:idol": "偶像投影",
+    "aria:idolnote": "偶像投影（Note）",
+    "aria:robot": "构造体形态",
+    "aria:robotnote": "构造体形态（Note）"
+  },
   "motion_bases": {
     "aria:idol": "idol",
     "aria:idolnote": "idol",

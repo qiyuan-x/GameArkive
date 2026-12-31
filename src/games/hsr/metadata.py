@@ -180,6 +180,9 @@ def relic_set(name: str) -> str:
     return _simple_items_index("relics").get(name.casefold(), {}).get("set", "")
 
 
+ROLE_UI_RE = re.compile(r"UI_(?:Avatar_(\d{4})_Grad_\d+|Gacha_(\d{4})_Deco)", re.I)
+
+
 def image_info(raw_name: str) -> tuple[str, str, bool]:
     name = raw_name.strip()
     group = image_category(name)
@@ -187,9 +190,13 @@ def image_info(raw_name: str) -> tuple[str, str, bool]:
     if entry.get("cn"):
         return entry["cn"], entry.get("group") or group, True
     match = re.fullmatch(r"(?:GachaImg(?:_Novice|_Standard)?|GachaBg|Card|CardFigure)_(\d{4})(?:_[a-z]+\d*)?", name, re.I)
-    if match:
+    role_id = match[1] if match else None
+    if not role_id and (ui := ROLE_UI_RE.fullmatch(name)):
+        role_id = ui[1] or ui[2]
+        group = "界面"
+    if role_id:
         _, data = load_mapping(GAME_ID, "images")
-        role = data.get("roles", {}).get(match[1])
+        role = data.get("roles", {}).get(role_id)
         if role:
             return role, group, True
     return name, group, False

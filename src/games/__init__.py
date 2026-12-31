@@ -29,15 +29,16 @@ def get_adapter(adapter_id: str) -> GameAdapter:
 
 
 def resolve_adapter_for_directory(root: Path) -> tuple[GameAdapter, GameDetectResult]:
+    # 安装树优先。散装块必须能唯一确定游戏，不能按注册顺序混库。
     for adapter in _ADAPTERS:
-        result = adapter.detect(root)
-        if result is not None:
+        if adapter.data_directory(root) and (result := adapter.detect(root)):
             return adapter, result
     fallback = _BY_ID["generic_unity"]
-    return fallback, GameDetectResult(
-        adapter_id=fallback.id,
-        game_name=root.name or fallback.name,
-        bridge_game_type=fallback.bridge_game_type,
-        root=root,
-        version="",
-    )
+    matches = [(adapter, result) for adapter in _ADAPTERS
+               if adapter is not fallback and (result := adapter.detect(root))]
+    if len(matches) > 1:
+        raise ValueError("检测到多种游戏的资源块，请分开存放并分别添加独立快照。")
+    if matches:
+        return matches[0]
+    return fallback, fallback.detect(root) or GameDetectResult(
+        fallback.id, root.name or fallback.name, fallback.bridge_game_type, root)

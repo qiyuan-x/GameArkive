@@ -341,10 +341,11 @@ function buildEntityCard(item, sectionIdOverride = '') {
 
   const info = el('div', 'card-info');
   const titleEl = el('div', 'card-title', item.name);
-  titleEl.title = [item.name, item.english_name, item.native_name].filter(Boolean).join(' · ');
+  titleEl.title = [item.name, item.subtitle, item.english_name, item.native_name].filter(Boolean).join(' · ');
   info.append(titleEl);
   const original = item.english_name || item.code || item.native_name;
-  if (item.has_cn && original && original !== item.name) info.append(el('div', 'card-sub', original));
+  if (item.subtitle) info.append(el('div', 'card-sub', item.subtitle));
+  else if (item.has_cn && original && original !== item.name) info.append(el('div', 'card-sub', original));
 
   card.append(banner, info);
   return card;

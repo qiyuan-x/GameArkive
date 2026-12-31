@@ -228,12 +228,6 @@ export function initStudio(cbs) {
     drawActions();
   });
 
-  for (const id of ['mesh-reset-visibility', 'mesh-show-all']) {
-    $(id).addEventListener('click', () => {
-      viewer?.resetMeshesVisibility(id === 'mesh-show-all');
-      panels.refreshLayerSelection();
-    });
-  }
   $('mesh-reset-pos').addEventListener('click', () => {
     viewer?.resetMeshOffsets(null);
     drawMeshes();

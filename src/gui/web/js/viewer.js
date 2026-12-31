@@ -435,6 +435,7 @@ export class ModelViewer {
 
   clear() {
     this.serial++;
+    this._reportAfterLoad = false;
     this.preparing = false;
     this.surfacePass?.dispose();
     this.surfacePass = null;
@@ -574,8 +575,9 @@ export class ModelViewer {
     } finally {
       if (version === this.serial) this.preparing = false;
     }
+    // 按需绘制在下一帧执行；静姿不会再靠播放循环更新三角形数。
+    this._reportAfterLoad = true;
     this.draw();
-    this.report();
     return true;
   }
 
@@ -860,7 +862,8 @@ export class ModelViewer {
     this._drawFrame();
     if (animated || this._dragState || this._cameraMoving()) this.requestRender();
     if (!this._dirty) this.previous = null;
-    if (this.playing && (!this.lastReport || now - this.lastReport > 45)) {
+    if (this._reportAfterLoad || (this.playing && (!this.lastReport || now - this.lastReport > 45))) {
+      this._reportAfterLoad = false;
       this.lastReport = now;
       this.report();
     }

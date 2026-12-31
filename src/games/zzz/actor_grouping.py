@@ -8,7 +8,7 @@ from core.contracts import AssetEntity, safe_name
 from .motions import attach_default_tracks
 from .metadata import (
     ACTION_GROUPS, action_label, aux_aliases_for, canonical_code, default_idle_override,
-    display_info, idle_base_tail, is_noise_role, is_protagonist, is_skin_token, layer_names,
+    display_info, form_name, idle_base_tail, is_noise_role, is_protagonist, is_skin_token, layer_names,
     model_scene_info, motion_base, npc_info, skin_name, split_role_and_skin, variant_label,
 )
 from .clip_rules import _clip_tail, _normalize_variant, _pick_idle_action_id
@@ -259,6 +259,7 @@ def add_actors(adapter, catalog, version, merged_actors, entities, sections) -> 
                     clip_list, var_raw, explicit_idle, base_key),
                 "aux_cabs": model_aux,
                 "skin_name": skin,
+                "form_name": form_name(var_raw, code),
                 "layer_names": names_by_layer,
                 "label": m["name"],
             }

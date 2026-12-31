@@ -103,6 +103,7 @@ def _agents_index() -> dict[str, Any]:
         "default_idles": default_idles,
         "aux_aliases": aux_aliases,
         "skins": skins,
+        "forms": data_a.get("forms", {}),
         "motion_bases": data_a.get("motion_bases", {}),
         "idle_bases": {**data_a.get("idle_bases", {}), **data_p.get("idle_bases", {})},
         "layer_names": data_a.get("layer_names", {}),
@@ -297,6 +298,15 @@ def enemy_info(code: str) -> tuple[str, str, bool]:
     return code, "", False
 
 
+def enemy_parent_names(code: str) -> tuple[str, ...]:
+    # 仅按完整后缀找一次父族。不递归剥词，也不视为图鉴名命中。
+    match = re.fullmatch(r"(.+?)(?:GreyPro|Pro)", code, re.I)
+    if not match:
+        return ()
+    cn, en, known = enemy_info(match[1])
+    return (cn, en) if known else ()
+
+
 def default_idle_override(section: str, code: str) -> str:
     """支持在各自独立映射表（agents/protagonists/npcs/bangboos/enemies.json）中按需设置 default_idle 覆盖默认站姿。"""
     key = (code or "").strip().casefold()
@@ -421,10 +431,14 @@ def skin_name(variant: str, role_code: str) -> str:
     return _agents_index()["skins"].get((role_code.casefold(), variant.casefold()), "")
 
 
+def form_name(variant: str, role_code: str) -> str:
+    return _agents_index()["forms"].get(f"{role_code}:{variant}".casefold(), "")
+
+
 def variant_label(variant: str, role_code: str = "") -> str:
     if not variant or variant.casefold() in ("origin", "default", "original"):
         return "默认外观"
-    return skin_name(variant, role_code) or variant
+    return skin_name(variant, role_code) or form_name(variant, role_code) or variant
 
 
 def action_category(name: str) -> str:

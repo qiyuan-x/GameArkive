@@ -1,6 +1,13 @@
 {
   "_comment": "《绝区零》NPC 独立名称映射表（npcs，含城镇店铺与剧情具名 NPC）。可在 data/mappings/zzz/npcs.json 中热更新追加。",
   "items": {
+    "Fairy": { "cn": "Fairy", "en": "Fairy", "original": true },
+    "Twiggy": { "cn": "崔姬", "en": "Twiggy" },
+    "GrannyLeisha": { "cn": "蕾莎婆婆", "en": "Granny Leisha" },
+    "Orchidea": { "cn": "兰", "en": "Orchidea" },
+    "OldDemir": { "cn": "老德米尔", "en": "Old Demir" },
+    "BettyBrenda": { "cn": "贝蒂·布伦达", "en": "Betty Brenda" },
+    "Ophelia": { "cn": "奥菲莉亚", "en": "Ophelia" },
     "Asha": { "cn": "阿莎", "en": "Asha" },
     "Coco": { "cn": "可可", "en": "Coco" },
     "BigDaddy": { "cn": "老爹", "en": "Big Daddy" },

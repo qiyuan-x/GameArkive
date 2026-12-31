@@ -159,7 +159,7 @@ def build_entity(adapter, catalog, version, sec_id, gkey, deduped, actions, clip
                 kind = _enemy_kind(ent["name"])
                 if kind == "actor":
                     form = enemy_variant(gkey, var)
-            v_label = form or ("默认外观" if idx == 0 else var or ent["name"])
+            v_label = ent.get("variant_label") or form or ("默认外观" if idx == 0 else var or ent["name"])
             if kind != "actor":
                 v_label = ent["name"]
         static = kind in ("weapon", "attachment") or tag == "full"

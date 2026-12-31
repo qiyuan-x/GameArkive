@@ -1,6 +1,6 @@
 /** 设置与游戏目录管理弹窗（固定按游戏全量扫描，默认导出目录明确显示路径且支持重置为每次选择）。 */
 
-import { $, api, btn, el, errorText, formatBytes, formatEta, makeGameBadge, notice } from './api.js';
+import { $, api, btn, el, errorText, formatBytes, formatEta, libraryVersion, makeGameBadge, notice } from './api.js';
 import { state } from './state.js';
 
 let onLibraryChanged = null;
@@ -69,6 +69,7 @@ export function initLibraryModal(changeCallback, beforeCallback) {
   $('source-path').addEventListener('change', () => {
     const val = $('source-path').value.trim();
     if (val) detectDirectory(val);
+    else if (!busy) setStatus('');
   });
 
   $('source-path').addEventListener('keydown', e => {
@@ -157,7 +158,7 @@ function renderSavedLibraries(cfg) {
     const row = el('div', isActive ? 'lib-row active' : 'lib-row');
     const head = el('div', 'lib-row-head');
     const info = el('div', 'lib-row-info');
-    const title = lib.version ? `${lib.name} v${lib.version}` : lib.name;
+    const title = lib.version ? `${lib.name} ${libraryVersion(lib.version)}` : lib.name;
     info.append(el('strong', '', title), el('span', 'muted', lib.path));
     head.append(makeGameBadge(lib), info);
     const actions = el('div', 'lib-row-actions');
@@ -175,7 +176,9 @@ function renderSavedLibraries(cfg) {
 async function detectDirectory(folder) {
   try {
     const info = await api('detect_directory', folder);
-    if (!busy && $('source-path').value.trim() === folder) setStatus(`识别为：${info.game_name}`);
+    if (busy || $('source-path').value.trim() !== folder) return;
+    const label = [info.game_name, libraryVersion(info.version)].filter(Boolean).join(' ');
+    setStatus([`识别为：${label}`, info.predownload_notice].filter(Boolean).join('。'));
   } catch (err) {
     if (!busy && $('source-path').value.trim() === folder) setStatus(errorText(err), true);
   }
@@ -262,11 +265,12 @@ export async function runSync(path = null, adapterOverride = null) {
       .join(' · ');
     const msg = `${modeLabel}${summary ? '：' + summary : ''}`;
     const warning = info.failed ? `${info.failed} 个包读取失败，下次更新时将重试。` : '';
-    setStatus(warning, Boolean(warning));
-    notice(warning ? `${msg}。 ${warning}` : msg);
+    const hint = [warning, info.predownload_notice].filter(Boolean).join(' ');
+    setStatus(hint, Boolean(warning));
+    notice(hint ? `${msg}。 ${hint}` : msg);
 
     const hasData = Object.values(info.counts || {}).some(n => n > 0);
-    if (hasData && !warning) $('library-modal').hidden = true;
+    if (hasData && !hint) $('library-modal').hidden = true;
   } catch (err) {
     watching = false;
     state.syncing = false;

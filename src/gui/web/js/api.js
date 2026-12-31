@@ -80,6 +80,11 @@ export function notice(message, options = {}) {
   toastTimer = setTimeout(() => { toast.hidden = true; }, isError ? 6000 : (actionLabel ? 5500 : 3200));
 }
 
+export function libraryVersion(version) {
+  if (!version) return '';
+  return version === '独立快照' ? version : 'v' + version;
+}
+
 export function makeGameBadge(lib) {
   const letter = (lib?.name || 'G').slice(0, 1).toUpperCase();
   if (lib?.icon_url) {

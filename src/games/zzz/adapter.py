@@ -5,9 +5,9 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from core.fs_utils import is_reparse, walk_package_files
-from core.contracts import AssetEntity, GameDetectResult, LibrarySnapshot, SectionSpec, safe_name
-from games.base import GameAdapter, describe_actions, source_order
+from core.fs_utils import safe_subdir, walk_package_files
+from core.contracts import AssetEntity, LibrarySnapshot, SectionSpec, safe_name
+from games.base import BlockGameAdapter, describe_actions, source_order
 from games.mapping_store import load_mapping, mapping_fingerprint
 from games.media import index_images, keep_image, media_item
 from . import catalog as rules
@@ -47,27 +47,10 @@ IMAGE_NOISE_RE = re.compile(
 )
 
 
-def _zzz_data_dir(game: Path) -> Path | None:
-    if game.name.lower() == ZZZ_DATA.lower():
-        return game
-    child = game / ZZZ_DATA
-    return child if child.is_dir() and not is_reparse(child) else None
-
-
-def _game_version(game: Path) -> str:
-    root = game.parent if game.name.lower() == ZZZ_DATA.lower() else game
-    try:
-        with (root / "config.ini").open(encoding="utf-8-sig", errors="replace") as config:
-            for line in config:
-                key, _, value = line.strip().partition("=")
-                if key.lower() == "game_version":
-                    return value.strip()
-    except OSError:
-        pass
-    return ""
-
-
-class ZzzAdapter(GameAdapter):
+class ZzzAdapter(BlockGameAdapter):
+    data_name = ZZZ_DATA
+    block_path = "Blocks"
+    block_ext = ".blk"
     id = "zzz"
     name = "绝区零"
     bridge_game_type = "ZZZ"
@@ -78,7 +61,7 @@ class ZzzAdapter(GameAdapter):
     preview_texture_slots = TEXTURE_SLOTS
     preview_material_properties = MATERIAL_PROPERTIES
     default_shader = "toon"
-    catalog_salt = "v4"
+    catalog_salt = "v5"
 
     def companion_action(self, entity: AssetEntity, model: dict, entities: dict[str, AssetEntity],
                          code: str, action_name: str) -> tuple[dict, bool] | None:
@@ -132,28 +115,15 @@ class ZzzAdapter(GameAdapter):
             return "Bip001"
         return None
 
-    def detect(self, root: Path) -> GameDetectResult | None:
-        data_dir = _zzz_data_dir(root)
-        if data_dir is None:
-            return None
-        return GameDetectResult(
-            adapter_id=self.id,
-            game_name=self.name,
-            bridge_game_type=self.bridge_game_type,
-            root=root,
-            version=_game_version(root),
-        )
-
     def discover_packages(self, root: Path, file_stats: dict | None = None) -> list[Path]:
-        data_dir = _zzz_data_dir(root)
+        data_dir = self.data_directory(root)
         if data_dir is None:
-            raise ValueError("未找到 ZenlessZoneZero_Data 目录，请选择《绝区零》安装目录。")
-
+            return self.snapshot_packages(root, file_stats)
         sources: list[Path] = []
         for sub in ("StreamingAssets/Blocks", "Persistent/Blocks"):
-            block_dir = data_dir / sub
-            if block_dir.parent.is_dir() and not is_reparse(block_dir.parent):
-                sources.extend(walk_package_files(block_dir, {".blk"}, 0, file_stats, recursive=False))
+            block_dir = safe_subdir(data_dir, sub)
+            if block_dir:
+                sources.extend(walk_package_files(block_dir, {self.block_ext}, 1, file_stats, recursive=False))
 
         sources.sort()
         return sources

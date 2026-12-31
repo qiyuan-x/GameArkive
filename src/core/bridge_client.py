@@ -124,12 +124,16 @@ class BridgeClient(ScanRunner, PreviewCache, TextureQueue):
     def validate_game_root(self, value: str | Path) -> Path:
         raw = str(value).strip().strip('"')
         if not raw:
-            raise ValueError("请选择游戏安装目录。")
+            raise ValueError("请选择游戏安装目录或独立资源快照。")
+        if is_reparse(Path(raw)):
+            raise ValueError("请选择实际资源目录，不能使用重解析点。")
         game_path = Path(raw).resolve(strict=True)
         if not game_path.is_dir() or game_path == game_path.parent:
             raise ValueError("请选择具体的游戏安装目录，不要选择盘符根目录。")
         if self.home.is_relative_to(game_path) or game_path.is_relative_to(self.home):
             raise ValueError("游戏目录不能与工具目录互相包含。")
+        if any(part.casefold() in {"chunk", "ldiff"} for part in game_path.parts):
+            raise ValueError("不能直接读取预下载碎片，请选择已合并的完整资源快照或游戏安装目录。")
         return game_path
 
     def reader_environment(self) -> dict[str, str]:

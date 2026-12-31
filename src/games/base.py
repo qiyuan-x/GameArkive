@@ -3,11 +3,55 @@
 from __future__ import annotations
 
 import re
+import stat
 from abc import ABC, abstractmethod
 from collections import Counter
 from pathlib import Path
 
+from core.fs_utils import is_reparse, safe_entries, safe_subdir, walk_package_files
 from core.contracts import AssetEntity, GameDetectResult, LibrarySnapshot, SectionSpec
+
+
+def game_version(root: Path, data_dir: Path | None) -> str:
+    ini = (root.parent if root == data_dir else root) / "config.ini"
+    try:
+        if not is_reparse(ini):
+            with ini.open(encoding="utf-8-sig", errors="replace") as config:
+                for line in config:
+                    key, _, value = line.strip().partition("=")
+                    if key.lower() == "game_version":
+                        return value.strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _chunk_payload(folder: Path, *, nested=False) -> bool:
+    # 启动器还会留下零字节占位文件与配套的 LevelDB 目录。
+    for entry, info in safe_entries(folder):
+        name = entry.name.casefold()
+        if stat.S_ISDIR(info.st_mode):
+            if not nested and not name.endswith("_db") and _chunk_payload(Path(entry.path), nested=True):
+                return True
+        elif stat.S_ISREG(info.st_mode) and info.st_size:
+            if name in {"current", "lock", "log", "log.old"} or name.startswith("manifest-"):
+                continue
+            if not name.endswith((".ldb", ".log", ".json", ".ini", ".tmp", ".part")):
+                return True
+    return False
+
+
+def _predownload_notice(root: Path) -> str:
+    for entry, info in safe_entries(root):
+        name = entry.name.casefold()
+        if stat.S_ISDIR(info.st_mode):
+            found = name == "ldiff" or (name == "chunk" and _chunk_payload(Path(entry.path)))
+        else:
+            found = stat.S_ISREG(info.st_mode) and (
+                name.endswith(".hdiff") or ("_hdiff_" in name and name.endswith(".zip")))
+        if found:
+            return "检测到未合并的预下载差分包。目前仅读取已合并资源，请待官方启动器更新完成后再刷新。"
+    return ""
 
 
 def source_order(item: dict) -> tuple:
@@ -118,6 +162,15 @@ class GameAdapter(ABC):
         """返回用于持久化分组索引校验的盐值（含映射表文件指纹，映射热更新后自动重建索引）。"""
         return self.catalog_salt
 
+    def data_directory(self, root: Path) -> Path | None:
+        """返回已识别的安装数据目录；无标准安装结构时返回 None。"""
+        return None
+
+    def predownload_notice(self, root: Path) -> str:
+        if root == self.data_directory(root):
+            return _predownload_notice(root.parent) or _predownload_notice(root)
+        return _predownload_notice(root)
+
     @abstractmethod
     def detect(self, root: Path) -> GameDetectResult | None:
         """检测给定目录是否匹配本游戏；不匹配返回 None。"""
@@ -205,3 +258,41 @@ class GameAdapter(ABC):
 
     def rebase_bone_for_clip(self, clip_name: str) -> str | None:
         return None
+
+
+class BlockGameAdapter(GameAdapter):
+    """标准安装树优先；独立快照只认指定短路径或直属的完整块。"""
+
+    data_name: str
+    block_path: str
+    block_ext: str
+
+    def data_directory(self, root: Path) -> Path | None:
+        if root.name.casefold() == self.data_name.casefold():
+            return root if root.is_dir() and not is_reparse(root) else None
+        return safe_subdir(root, self.data_name)
+
+    def _snapshot_folder(self, root: Path) -> Path | None:
+        for folder in (safe_subdir(root, self.block_path), root):
+            if folder is None:
+                continue
+            for entry, info in safe_entries(folder):
+                if stat.S_ISREG(info.st_mode) and info.st_size and entry.name.lower().endswith(self.block_ext):
+                    return folder
+        return None
+
+    def detect(self, root: Path) -> GameDetectResult | None:
+        data = self.data_directory(root)
+        if data is None and not self._snapshot_folder(root):
+            return None
+        base = root.parent if root == data else root
+        version = game_version(root, data) if data else ""
+        if not version and not (data and any((base / exe).is_file() for exe in self.executable_names)):
+            version = "独立快照"
+        return GameDetectResult(self.id, self.name, self.bridge_game_type, root, version)
+
+    def snapshot_packages(self, root: Path, file_stats: dict | None) -> list[Path]:
+        folder = self._snapshot_folder(root)
+        if not folder:
+            raise ValueError(f"未找到 {self.name} 的完整资源包，请选择安装目录或独立快照。")
+        return walk_package_files(folder, {self.block_ext}, 1, file_stats, recursive=False)

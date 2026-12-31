@@ -125,6 +125,7 @@ class AssetEntity:
     showcase: dict | None = None
     default_model_id: str = ""
     search_aliases: tuple[str, ...] = ()
+    subtitle: str = ""
 
     def default_model(self) -> dict:
         if self.default_model_id in self.models:
@@ -149,6 +150,7 @@ class AssetEntity:
             "search_aliases": list(self.search_aliases),
             "code": self.code,
             "native_name": native_name,
+            "subtitle": self.subtitle,
             "model_names": [m["name"] for m in self.models.values()],
             "has_cn": self.has_localized_name,
             "version": self.version,
@@ -221,6 +223,7 @@ class AssetEntity:
             "full_name": self.full_name,
             "search_aliases": list(self.search_aliases),
             "has_localized_name": bool(self.has_localized_name),
+            "subtitle": self.subtitle,
             "version": self.version,
             "default_model_id": self.default_model().get("id", ""),
             "models": self.models,
@@ -245,6 +248,7 @@ class AssetEntity:
             version=str(data.get("version", "")),
             default_model_id=str(data.get("default_model_id") or ""),
             search_aliases=tuple(data.get("search_aliases") or ()),
+            subtitle=str(data.get("subtitle") or ""),
             models=dict(data.get("models") or {}),
             actions=dict(data.get("actions") or {}),
             aux_cabs=tuple(data.get("aux_cabs") or ()),

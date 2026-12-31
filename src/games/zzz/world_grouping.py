@@ -8,7 +8,7 @@ from core.contracts import AssetEntity, link_scene_model, safe_name
 from games.base import source_order
 from . import catalog as rules
 from .metadata import (
-    ACTION_GROUPS, action_label, bangboo_info, default_idle_override, enemy_info, is_protagonist,
+    ACTION_GROUPS, action_label, bangboo_info, default_idle_override, enemy_info, enemy_parent_names, is_protagonist,
     is_scene_prop, npc_info, prop_info, wengine_info,
 )
 from .clip_rules import _pick_idle_action_id
@@ -275,10 +275,13 @@ def add_enemies(adapter, catalog, version, enemy_groups, entities, sections) -> 
         primary = _link_scenes(section, formatted_models)
         if helper:
             mon_cn, mon_en, mon_loc = prop_info(code, (mon_cn, mon_en, mon_loc))
+        family = enemy_parent_names(code) if not mon_loc and not helper else ()
         entity = AssetEntity(
             id=rid,
             section=section,
             name=mon_cn,
+            search_aliases=family,
+            subtitle=f"派生自：{family[0]}" if family else "",
             english_name=mon_en,
             code=code,
             full_name=mon_cn if mon_loc else f"Monster_{code}",

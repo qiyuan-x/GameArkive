@@ -1,6 +1,6 @@
 /** 应用入口：侧边栏可收起为窄图标栏、无游戏时彻底清零、返回列表保留滚动位置。 */
 
-import { $, api, btn, el, errorText, makeGameBadge, notice } from './api.js';
+import { $, api, btn, el, errorText, libraryVersion, makeGameBadge, notice } from './api.js';
 import { initBrowser, loadCurrentSection, patchCardThumbDom, resetLibraryBrowser, syncBatchRefreshButton } from './browser.js';
 import { initLibraryModal, openLibraryModal, populateModal } from './library_modal.js';
 import { state } from './state.js';
@@ -62,12 +62,12 @@ function renderSidebar() {
       if (!isActiveGame) await switchGameLibrary(lib.id);
       else await openSection('overview');
     }, isActiveGame && state.sectionId === 'overview' ? 'side-game-btn active' : 'side-game-btn');
-    gameBtn.title = lib.version ? `${lib.name} v${lib.version}` : lib.name;
+    gameBtn.title = lib.version ? `${lib.name} ${libraryVersion(lib.version)}` : lib.name;
 
     const badge = makeGameBadge(lib);
     const nameSpan = el('span', 'side-game-name', lib.name || '未命名游戏');
     gameBtn.append(badge, nameSpan);
-    if (lib.version) gameBtn.append(el('em', 'side-ver', `v${lib.version}`));
+    if (lib.version) gameBtn.append(el('em', 'side-ver', libraryVersion(lib.version)));
     wrap.append(gameBtn);
 
     if (isActiveGame && (state.sections || []).length) {

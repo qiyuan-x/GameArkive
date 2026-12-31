@@ -7,7 +7,7 @@ from pathlib import Path
 
 from core.fs_utils import is_reparse, walk_package_files
 from core.contracts import AssetEntity, GameDetectResult, LibrarySnapshot, SectionSpec, safe_name
-from games.base import GameAdapter, action_words, describe_actions
+from games.base import GameAdapter, action_words, describe_actions, game_version
 from . import catalog as rules
 
 
@@ -39,19 +39,6 @@ def _match_known_profile(root: Path):
         if child.is_dir() and not is_reparse(child):
             return child, display_name, game_type, subdirs
     return None
-
-
-def _read_config_version(root: Path, data_dir: Path | None) -> str:
-    base = root.parent if (data_dir is not None and root == data_dir) else root
-    try:
-        with (base / "config.ini").open(encoding="utf-8-sig", errors="replace") as f:
-            for line in f:
-                key, _, value = line.strip().partition("=")
-                if key.lower() == "game_version":
-                    return value.strip()
-    except OSError:
-        pass
-    return ""
 
 
 def _pick_generic_idle(clips: list[dict]) -> str:
@@ -86,6 +73,10 @@ class GenericUnityAdapter(GameAdapter):
     def sections(self) -> list[SectionSpec]:
         return rules.sections()
 
+    def data_directory(self, root: Path) -> Path | None:
+        profile = _match_known_profile(root)
+        return profile[0] if profile else None
+
     def detect(self, root: Path) -> GameDetectResult | None:
         if not root.is_dir():
             return None
@@ -97,14 +88,14 @@ class GenericUnityAdapter(GameAdapter):
                 game_name=display_name,
                 bridge_game_type=game_type,
                 root=root,
-                version=_read_config_version(root, data_dir),
+                version=game_version(root, data_dir),
             )
         return GameDetectResult(
             adapter_id=self.id,
             game_name=root.name or self.name,
             bridge_game_type=self.bridge_game_type,
             root=root,
-            version=_read_config_version(root, None),
+            version=game_version(root, None),
         )
 
     def discover_packages(self, root: Path, file_stats: dict | None = None) -> list[Path]:

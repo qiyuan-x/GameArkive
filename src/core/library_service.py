@@ -17,6 +17,7 @@ from .config_store import ConfigStore
 from .cache_inventory import CacheInventory
 from .contracts import AssetEntity, LibrarySnapshot, read_json, safe_name, scoped, stable_id, stamp, write_json
 from .export_files import ExportFiles
+from .fs_utils import safe_entries
 from .index_store import INDEX_SCHEMA, IndexStore
 from .pe_icon import ensure_game_icon
 from .search_service import SearchService
@@ -101,6 +102,8 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheIn
 
     def detect_directory(self, folder: str) -> dict:
         game_path = self.bridge.validate_game_root(folder)
+        if not any(safe_entries(game_path)):
+            raise ValueError("未找到资源包，请选择游戏安装目录或独立完整快照。")
         adapter, info = resolve_adapter_for_directory(game_path)
         return {
             "path": str(game_path),
@@ -108,6 +111,7 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheIn
             "game_name": info.game_name,
             "bridge_game_type": info.bridge_game_type,
             "version": info.version,
+            "predownload_notice": adapter.predownload_notice(game_path),
             "sections": [s.to_dict() for s in adapter.sections()],
         }
 
@@ -186,7 +190,8 @@ class LibraryService(ConfigStore, IndexStore, SearchService, ThumbStore, CacheIn
                         counts = {s.id: len(self._sections.get(s.id, ())) for s in self._adapter.sections()}
                 finally:
                     self.bridge.progress = {}
-            return {**report, "library_id": library_id, "game_name": target["name"], "counts": counts, "path": game_str}
+            return {**report, "library_id": library_id, "game_name": target["name"], "counts": counts,
+                    "path": game_str, "predownload_notice": adapter.predownload_notice(game_path)}
 
     def _commit_selection(self, libraries, active, loaded) -> None:
         config = {**self._configured, "libraries": libraries, "active_library": active["id"] if active else ""}

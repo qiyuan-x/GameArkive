@@ -5,9 +5,9 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from core.fs_utils import is_reparse, walk_package_files
-from core.contracts import AssetEntity, GameDetectResult, LibrarySnapshot, SectionSpec, safe_name, stable_id
-from games.base import GameAdapter, describe_actions
+from core.fs_utils import walk_package_files
+from core.contracts import AssetEntity, LibrarySnapshot, SectionSpec, safe_name, stable_id
+from games.base import BlockGameAdapter, describe_actions
 from games.mapping_store import mapping_fingerprint
 from games.media import index_images, keep_image, media_item
 from . import catalog as rules
@@ -15,7 +15,7 @@ from .media import build_lightcones
 from . import materials
 # 旧调用方也从 adapter 导入元数据与分组辅助函数。
 from .metadata import (
-    LIGHTCONE_RE, ACTION_GROUPS, action_category, action_label, canonical_code, display_info,
+    LIGHTCONE_RE, ROLE_UI_RE, ACTION_GROUPS, action_category, action_label, canonical_code, display_info,
     enemy_info, enemy_variant, form_name, image_info, is_noise_code, relic_info, relic_set,
     npc_info, role_body_type, skin_name, variant_label,
 )
@@ -72,27 +72,10 @@ IMAGE_NOISE_RE = re.compile(
 )
 
 
-def _hsr_data_dir(root: Path) -> Path | None:
-    if root.name.lower() == HSR_DATA.lower():
-        return root
-    child = root / HSR_DATA
-    return child if child.is_dir() and not is_reparse(child) else None
-
-
-def _game_version(root: Path) -> str:
-    base = root.parent if root.name.lower() == HSR_DATA.lower() else root
-    try:
-        with (base / "config.ini").open(encoding="utf-8-sig", errors="replace") as f:
-            for line in f:
-                key, _, value = line.strip().partition("=")
-                if key.lower() == "game_version":
-                    return value.strip()
-    except OSError:
-        pass
-    return ""
-
-
-class HsrAdapter(GameAdapter):
+class HsrAdapter(BlockGameAdapter):
+    data_name = HSR_DATA
+    block_path = "Asb/Windows"
+    block_ext = ".block"
     id = "hsr"
     name = "崩坏：星穹铁道"
     bridge_game_type = "SR"
@@ -103,7 +86,7 @@ class HsrAdapter(GameAdapter):
     preview_non_diffuse_patterns = materials.NON_DIFFUSE_PATTERNS
     executable_names = ("StarRail.exe",)
     default_shader = "toon"
-    catalog_salt = "v4"
+    catalog_salt = "v5"
 
     def preview_material_version(self, model: dict) -> int:
         return materials.MATERIAL_VERSION
@@ -134,24 +117,10 @@ class HsrAdapter(GameAdapter):
     def classify_action(self, raw_name: str) -> str:
         return action_category(raw_name)
 
-    def detect(self, root: Path) -> GameDetectResult | None:
-        if not root.is_dir():
-            return None
-        data_dir = _hsr_data_dir(root)
-        if data_dir is None:
-            return None
-        return GameDetectResult(
-            adapter_id=self.id,
-            game_name=self.name,
-            bridge_game_type=self.bridge_game_type,
-            root=root,
-            version=_game_version(root),
-        )
-
     def discover_packages(self, root: Path, file_stats: dict | None = None) -> list[Path]:
-        data_dir = _hsr_data_dir(root)
+        data_dir = self.data_directory(root)
         if data_dir is None:
-            raise ValueError("未找到 StarRail_Data 目录，请选择《崩坏：星穹铁道》安装目录。")
+            return self.snapshot_packages(root, file_stats)
         sources: list[Path] = []
         for sub in HSR_SUBDIRS:
             sources.extend(walk_package_files(data_dir / sub, HSR_BUNDLE_EXTS, file_stats=file_stats))
@@ -312,6 +281,14 @@ class HsrAdapter(GameAdapter):
                     model_groups["npcs"].setdefault(npc_key, []).append((0, var, "render", entry))
                 continue
 
+            # 活动前缀不是实体名；保留外观和物理条目，不替换常规佩佩。
+            rhythm = re.fullmatch(r"NPC_MusicRhythm_Peppy_(\d{2})_Render", name, re.I)
+            if rhythm:
+                variant = "MusicRhythm" if rhythm[1] == "00" else f"MusicRhythm_{rhythm[1]}"
+                model_groups["npcs"].setdefault("Peppy", []).append(
+                    (1, variant, "render", {**entry, "variant_label": variant}))
+                continue
+
             m_npc = NPC_GENERIC_RE.match(name)
             if m_npc:
                 tail = (m_npc.group(3) or "").strip("_")
@@ -342,6 +319,9 @@ class HsrAdapter(GameAdapter):
         for key, entry in sorted(relics_seen.items()):
             sections["relics"].append(media_item(entry, *relic_info(key), subtitle=relic_set(key)))
         index_images(sections, images_seen, self.section_spec("images"), image_info)
+        for image in sections["images"]:
+            if image["localized"] and ROLE_UI_RE.fullmatch(image["raw_name"]):
+                image["subtitle"] = "关联角色"
         for entity in entities.values():
             describe_actions(entity, adventure_prefix="_adv_ani_")
         return LibrarySnapshot(entities=entities, sections=sections)
