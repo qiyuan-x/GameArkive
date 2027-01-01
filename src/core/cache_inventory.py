@@ -5,6 +5,7 @@ import stat
 from pathlib import Path
 
 from . import artifact_store as store
+from .catalog import CATALOG_SCHEMA
 from .fs_utils import _linked, is_reparse
 
 
@@ -31,6 +32,13 @@ class CacheInventory:
         history = set(catalog.get("previous_revisions", ())) - {current}
         retained = set(catalog.get("retained_revisions", ()))
         retained.add(catalog.get("parent_revision"))
+        # 离线快照仍可浏览，但旧表里的 ABI 或缺失的定位凭据不能证明同代产物失效。
+        reader = self.bridge.view_reader
+        if "legacy_files" in catalog and not self.bridge.legacy_ready(catalog):
+            retained.add(current)
+        elif catalog.get("catalog_schema") == CATALOG_SCHEMA and (
+                not reader or catalog.get("needs_rescan") or catalog.get("reader_abi") != reader["reader_abi"]):
+            retained.add(current)
         thumbs = self.bridge.library_thumbs_dir(lid)
         meta = self._load_thumb_meta(lid)
         saved = list(meta.items())
