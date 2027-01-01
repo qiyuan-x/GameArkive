@@ -65,7 +65,7 @@ internal static partial class ServeEngine
                     if (game.Type == GameType.SR && (root.m_Name.StartsWith("Avatar_", StringComparison.Ordinal) ||
                         root.m_Name.StartsWith("NPC_Avatar_", StringComparison.Ordinal)) &&
                         owner?.m_Name is "Body" or "Body_01" or "Body_02" or "Hair" or "Hair_00" or "Hair_01" or "Face" &&
-                        renderer.m_Materials.All(p => p == null || p.m_PathID == 0)) emptyParts++;
+                        (renderer.m_Materials.Count == 0 || renderer.m_Materials.Any(p => p == null || p.m_PathID == 0))) emptyParts++;
                     Meshes++;
                     if (renderer is SkinnedMeshRenderer { m_Bones.Count: > 0 }) Skins++;
                     LodOnly &= LodPathRe.IsMatch(owner?.m_Name ?? "");

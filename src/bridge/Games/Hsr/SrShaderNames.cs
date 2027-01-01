@@ -28,6 +28,13 @@ internal static class SrShaderNames
                     reader.Reset();
                     var data = reader.ReadBytes((int)Math.Min(obj.byteSize, 4 * 1024 * 1024));
                     int start = data.AsSpan().IndexOf("miHoYo/CRP_"u8);
+                    // SR 的空效果材质也有真实 Shader，但名称不带 CRP_。只接受完整的对齐字符串。
+                    if (start < 0 && game.Type == GameType.SR)
+                    {
+                        var empty = "miHoYo/Empty Default Shader"u8;
+                        start = data.AsSpan().IndexOf(empty);
+                        if (start < 4 || BitConverter.ToInt32(data, start - 4) != empty.Length) continue;
+                    }
                     if (start < 4 || start % 4 != 0) continue;
                     int length = BitConverter.ToInt32(data, start - 4);
                     if (length is < 12 or > 256 || start + length > data.Length) continue;

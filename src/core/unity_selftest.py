@@ -26,7 +26,7 @@ MANAGED = {
 LICENSES = ("LICENSE", "licenses/GameArkive.txt", "licenses/THIRD-PARTY.md")
 PROFILES = dict(Normal=0, ZZZ=13, SR=11, GI=2, BH3=8, TOT=18, ArknightsEndfield=35,
                 LoveAndDeepspace=43, PGR_GLB_KR=47, PGR_CN_JP_TW=48, RewindingCadence=71, AzurPromiliaCBT2=72)
-ABI = {"locator": 1, "index": 2, "sidecar": "unity-cab-3", "model": 4, "motion": 1, "texture": 1, "material": 1}
+ABI = {"locator": 1, "index": 2, "sidecar": "unity-cab-3", "model": 4, "motion": 1, "texture": 1, "material": 2}
 FORMATS = {"model": ("fbx",), "motion": ("grm1", "fbx-animation"), "image": ("png",),
            "textures": ("png",), "export": ("fbx", "fbx-animation", "png")}
 FEATURES = ("index.delta", "textures.lazy", "motion.layers", "motion.morph")

@@ -127,12 +127,49 @@ internal static partial class ServeEngine
     }
 
     private static SrAssets? LoadSrSlots(Game game, CabMapLookup index,
-        SkinnedMeshRenderer[] skins, SrRef[][] slots)
+        SkinnedMeshRenderer[] skins, SrRef[][] slots, SkinnedMeshRenderer[]? originals = null)
     {
         // Art 内部和外部材质同等处理。部分面部模板材质与大量
         // Shader 同包，只反序列化槽位指向的 Material 和 Texture2D，不展开程序。
         var materials = slots.SelectMany(row => row).ToHashSet();
         var textures = new HashSet<SrRef>();
+        // 附加槽可能复用已挂接的同一对象。沿用实例，避免把同一张图判为同名冲突。
+        var pointers = new Dictionary<SrRef, PPtr<Material>>();
+        var loaded = new Dictionary<SrRef, Texture2D>();
+        foreach (var ptr in (originals ?? []).SelectMany(s => s.m_Materials))
+        {
+            if (ptr == null || !ptr.TryGet(out var mat) || !SrLocated(index, mat.assetsFile)) continue;
+            var key = new SrRef(mat.assetsFile.fileName, mat.m_PathID);
+            if (materials.Contains(key)) pointers.TryAdd(key, ptr);
+            foreach (var (_, env) in mat.m_SavedProperties?.m_TexEnvs ?? [])
+                if (env.m_Texture != null && env.m_Texture.TryGet(out var tex) && tex is Texture2D image && SrLocated(index, image.assetsFile))
+                    loaded.TryAdd(new(image.assetsFile.fileName, image.m_PathID), image);
+        }
+        void Bind()
+        {
+            // FBX 的材质表按名称寻址。两个不同物理对象同名时不能任取其一。
+            if (originals != null)
+            {
+                var names = new Dictionary<string, SrRef>(StringComparer.Ordinal);
+                foreach (var ptr in originals.SelectMany(s => s.m_Materials).Concat(pointers.Values))
+                {
+                    if (ptr == null || !ptr.TryGet(out var mat)) continue;
+                    var id = new SrRef(mat.assetsFile.fileName, mat.m_PathID);
+                    if (string.IsNullOrEmpty(mat.m_Name) ||
+                        (!names.TryAdd(mat.m_Name, id) && names[mat.m_Name] != id))
+                        throw new InvalidDataException();
+                }
+            }
+            for (int i = 0; i < skins.Length; i++)
+                for (int j = 0; j < slots[i].Length; j++)
+                    if (originals == null || skins[i].m_Materials[j].m_PathID == 0)
+                        skins[i].m_Materials[j] = pointers[slots[i][j]];
+        }
+        if (pointers.Count == materials.Count)
+        {
+            Bind();
+            return null;
+        }
         if (materials.Count > MaxDependencyCabs || materials.Any(m => m.Id == 0) ||
             SrOffsets(index, materials.Select(m => m.Cab)) is not { } offsets) return null;
         var probe = index.LoadCleanOffsets(game, offsets, metadataOnly: true);
@@ -156,7 +193,6 @@ internal static partial class ServeEngine
         bool bound = false;
         try
         {
-            var pointers = new Dictionary<SrRef, PPtr<Material>>();
             foreach (var file in manager.assetsFileList.Where(f => SrLocated(index, f)))
             foreach (var info in file.m_Objects)
             {
@@ -164,15 +200,14 @@ internal static partial class ServeEngine
                 if ((ClassIDType)info.classID == ClassIDType.Material && materials.Contains(key))
                 {
                     file.AddObject(new Material(new ObjectReader(file.reader, file, info, game)));
-                    pointers.Add(key, new PPtr<Material>(0, key.Id, file));
+                    if (originals == null || !pointers.ContainsKey(key))
+                        pointers.Add(key, new PPtr<Material>(0, key.Id, file));
                 }
                 if ((ClassIDType)info.classID == ClassIDType.Texture2D && textures.Contains(key))
-                    file.AddObject(new Texture2D(new ObjectReader(file.reader, file, info, game)));
+                    file.AddObject(loaded.GetValueOrDefault(key) ?? new Texture2D(new ObjectReader(file.reader, file, info, game)));
             }
             if (pointers.Count != materials.Count || pointers.Values.Any(p => !p.TryGet(out _))) return null;
-            for (int i = 0; i < skins.Length; i++)
-                for (int j = 0; j < slots[i].Length; j++)
-                    skins[i].m_Materials[j] = pointers[slots[i][j]];
+            Bind();
             bound = true;
             return new SrAssets(manager);
         }

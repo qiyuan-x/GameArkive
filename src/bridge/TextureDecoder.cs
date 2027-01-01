@@ -87,6 +87,7 @@ internal static partial class ServeEngine
 
             var report = new ExportReport(cabIndex, plan.Truncation(req));
             using var art = BindSrArt(model, game, cabIndex);
+            using var dynamicMaterials = BindSrDynamic(model, game, cabIndex);
             report.ReadMaterials(model, req, game);
             var allTextures = report.Textures;
 
