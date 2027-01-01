@@ -156,7 +156,7 @@ internal sealed class ProtocolV2(TextWriter output)
         runtime = Environment.Version.ToString(),
         supported_formats = SupportedFormats,
         features = new[] { "index.delta", "textures.lazy", "motion.layers", "motion.morph" },
-        reader_abi = new { locator = 1, index = 2, sidecar = "unity-cab-3", model = 4, motion = 1, texture = 1, material = 2 },
+        reader_abi = new { locator = 1, index = 2, sidecar = "unity-cab-3", model = 4, motion = 1, texture = 1, material = 3 },
         profiles = GameResolver.Profiles.Select(p => GameResolver.Resolve(p.ToString()).Type.ToString()).ToArray(),
         bindings = Program.CheckBindings()
     };

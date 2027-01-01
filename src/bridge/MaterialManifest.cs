@@ -55,17 +55,24 @@ internal static partial class ServeEngine
         public void ReadMaterials(GameObject root, JsonElement request, Game game)
         {
             int emptyParts = 0;
+            bool srAvatar = game.Type == GameType.SR && (root.m_Name.StartsWith("Avatar_", StringComparison.Ordinal) ||
+                root.m_Name.StartsWith("NPC_Avatar_", StringComparison.Ordinal));
             LodOnly = true;
             foreach (var renderer in ModelRenderers(root, this))
             {
                 renderer.m_GameObject.TryGet(out var owner);
                 var mesh = renderer is SkinnedMeshRenderer skin ? skin.m_Mesh : owner?.m_MeshFilter?.m_Mesh;
-                if (mesh != null && mesh.TryGet(out _))
+                bool hasMesh = mesh != null && mesh.TryGet(out _);
+                if (srAvatar && mesh is { m_PathID: not 0 } &&
+                    owner?.m_Name is "Body" or "Body_01" or "Body_02" or "Hair" or "Hair_00" or "Hair_01" or "Face")
                 {
-                    if (game.Type == GameType.SR && (root.m_Name.StartsWith("Avatar_", StringComparison.Ordinal) ||
-                        root.m_Name.StartsWith("NPC_Avatar_", StringComparison.Ordinal)) &&
-                        owner?.m_Name is "Body" or "Body_01" or "Body_02" or "Hair" or "Hair_00" or "Hair_01" or "Face" &&
-                        (renderer.m_Materials.Count == 0 || renderer.m_Materials.Any(p => p == null || p.m_PathID == 0))) emptyParts++;
+                    // 只看最终加载结果：原生空指针不是缺件，已由辅助包补回的网格也不计缺失。
+                    if (!hasMesh) Unresolved++;
+                    else if (renderer.m_Materials.Count == 0 ||
+                             renderer.m_Materials.Any(p => p == null || p.m_PathID == 0)) emptyParts++;
+                }
+                if (hasMesh)
+                {
                     Meshes++;
                     if (renderer is SkinnedMeshRenderer { m_Bones.Count: > 0 }) Skins++;
                     LodOnly &= LodPathRe.IsMatch(owner?.m_Name ?? "");

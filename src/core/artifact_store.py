@@ -50,7 +50,13 @@ def dependency(row):
 
 def abi(catalog, *names):
     versions = catalog.get("reader_abi", {})
-    return {name: versions.get(name) for name in names}
+    result = {name: versions.get(name) for name in names}
+    # SR 同代换表也可能改变主体网格。模型、补图、封面共用已有索引凭据，不重读包体。
+    if "material" in names and catalog.get("engine", "unity") == "unity" and catalog.get("profile") == "SR":
+        sources = catalog.get("legacy_files") or catalog.get("sidecars")
+        if sources:
+            result["material_sources"] = digest(sources)
+    return result
 
 
 def diagnostics(catalog, model, result, missing=()):
